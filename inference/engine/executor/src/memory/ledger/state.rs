@@ -1,0 +1,757 @@
+//! A store's record: its entries and their totals, and the hold a view takes of
+//! it.
+
+use std::collections::{BTreeMap, HashMap};
+use std::num::NonZeroU64;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
+
+use crate::memory::journal::{Journal, Own};
+use crate::memory::shortage::Persistence;
+use crate::memory::supply::Boundary;
+use crate::operation::RequestId;
+
+use super::changes::{Changes, Sampled};
+use super::estimate::Read;
+use super::pressure;
+use super::view::Ledger;
+use super::vocabulary::{CacheKind, CommittedKind, Entry, Holding, PoolClass, Value};
+
+/// One store's record, and the changes of its scope.
+pub(super) struct Store {
+    pub(super) identity: seismic::StoreIdentity,
+    pub(super) state: Mutex<State>,
+    pub(super) changes: Arc<Changes>,
+    /// The OS's pressure events in the store ([`Ledger::watch_pressure`]).
+    pub(super) pressure: Arc<pressure::Pressure>,
+    /// Where the footprints of grants' processes are read
+    /// ([`super::Footprints`]).
+    pub(super) footprints: Arc<dyn super::Footprints>,
+}
+
+/// Which entry of a store.
+pub type EntryId = u64;
+
+/// A store's entries and its latest reading. The totals are the entries'
+/// sums, kept with them.
+#[derive(Default)]
+pub(super) struct State {
+    pub(super) held: BTreeMap<EntryId, Entry>,
+    next: EntryId,
+    pub(super) committed: u64,
+    pub(super) cache: u64,
+    /// What entries' holders allocated of them, and what cache that
+    /// yielded still releases: the process's memory a reading shows.
+    pub(super) allocated: u64,
+    /// Of `allocated`, what the OS wires while the process holds it
+    /// (`seismic::memory::Wiring::Wired`): what a wired ceiling's count
+    /// shows of the process (§4.3).
+    pub(super) wired: u64,
+    /// The most `allocated` has been since the last restart
+    /// ([`seismic::memory::Store::restart_high_water`]).
+    pub(super) high_water: u64,
+    /// What cache yielded to claims in process and its holders have not
+    /// freed yet ([`Entry::releasing`]).
+    pub(super) releasing: u64,
+    /// Cache by kind ([`CacheKind::ALL`]'s order).
+    pub(super) cache_of: [u64; CacheKind::ALL.len()],
+    /// Each request's reservation, by admission.
+    pub(super) state_of: BTreeMap<RequestId, u64>,
+    /// The reservations that drew on a request slot, each with the slot's
+    /// entry and the bytes it drew ([`Ledger::reserve`], [`Ledger::extend`]),
+    /// which go back to the slot as it drops.
+    pub(super) lent: HashMap<EntryId, (EntryId, u64)>,
+    /// The grants, and the process each one's growth is credited from
+    /// ([`Grant`]).
+    pub(super) grants: BTreeMap<EntryId, super::grant::Granted>,
+    /// The process's own changes no sample shows yet.
+    pub(super) journal: Journal,
+    /// The latest folded reading and its per-reading state; none before the
+    /// first reading.
+    pub(super) folded: Option<FoldedReading>,
+    /// Where others' working set lies, from the store's paging signals.
+    pub(super) boundary: Boundary,
+    /// The store's shortage across readings.
+    pub(super) persistence: Persistence,
+    /// The store's granule pool slots, by class ([`PoolClass::index`],
+    /// [`Ledger::pool_block`]), each pairing its open pool (if opened) with
+    /// the sum of bytes held by pooled holdings of its class.
+    pub(super) pools: [PoolSlot; 2],
+    /// Moves on every change of the entries or a value
+    /// ([`Ledger::holdings_generation`]).
+    pub(super) holdings: u64,
+    /// Moves only when held or allocated bytes or attached child grants change
+    /// ([`Ledger::byte_holdings_generation`]), never on ranking-only `value()`
+    /// updates that do not alter OS or device memory footprint.
+    pub(super) byte_holdings: u64,
+    /// The readings folded in ([`Ledger::generation`]).
+    pub(super) readings: u64,
+    /// A claim was refused since the latest reading: it waits for the next
+    /// ([`Standing::Wait`]).
+    pub(super) waiting: bool,
+    /// Of what is releasing, what claims took in process
+    /// ([`Self::yields`]): held by them already. The rest was shed to a
+    /// shortage, held by no entry and allocated still, so it is not free
+    /// ([`Estimate::free`]).
+    pub(super) taken: u64,
+    /// The shortest interval between two readings across which others'
+    /// memory moved ([`Ledger::others_interval`]).
+    pub(super) others_interval: Option<Duration>,
+    /// The readings at which some of the process's bytes were neither in
+    /// what the store used nor reported outside RAM by the OS
+    /// ([`Estimate::unobserved_resident`]).
+    pub(super) unobserved_readings: u64,
+    /// The readings at which the process's bytes the store's use does not
+    /// hold exceeded what an exact OS count of its bytes out of RAM allows:
+    /// an accounting error ([`Estimate::accounting_violations`]).
+    pub(super) accounting_violations: u64,
+    /// The readings at which the wire count showed less than the process
+    /// wires ([`Estimate::unwired_shortfall`]).
+    pub(super) unwired_readings: u64,
+    /// Reclamation strategy for every cache and pool entry, keyed by `EntryId`,
+    /// set at entry creation and removed on [`Self::release`].
+    pub(super) reclaim: HashMap<EntryId, super::admission::Reclaim>,
+    /// Marginal value per byte of growing `CacheKind::Bank` into the bytes
+    /// actually freed by evicting `CacheKind::GraphSlots`, priced at
+    /// `free_room -> free_room + graph_slots_bytes`.
+    pub(super) bank_marginal_graph_slots: Option<Value>,
+    /// Marginal value per byte of growing `CacheKind::Bank` into the bytes
+    /// actually freed by evicting `CacheKind::Prefix`, priced at
+    /// `free_room -> free_room + prefix_bytes`.
+    pub(super) bank_marginal_prefix: Option<Value>,
+}
+
+/// The store's latest folded reading and the per-reading state that only
+/// exists once at least one reading has been folded.
+#[derive(Clone, Copy)]
+pub(super) struct FoldedReading {
+    /// The latest reading, as the ledger estimated it.
+    pub(super) read: Read,
+    /// Others' wired bytes at the latest reading that showed them, where the
+    /// store has a wired ceiling.
+    pub(super) wired_others: Option<u64>,
+    /// The latest reading a shortage was answered at ([`Ledger::shortage`]):
+    /// each reading is answered once.
+    pub(super) answered: Option<Sampled>,
+}
+
+/// One granule pool class's state in a store: its open pool (once opened) and
+/// the sum of bytes held by pooled holdings of its class.
+#[derive(Default)]
+pub(super) struct PoolSlot {
+    pub(super) pool: Option<Pool>,
+    /// What pooled holdings of this class hold ([`Holding::pool_class`]),
+    /// summed.
+    held: u64,
+}
+
+/// One of a store's granule pools: its entry, which every block is charged
+/// to, its block, the unit a shrink returns to the OS, and its optional
+/// reclaimer owned for the pool's lifetime (holding only a weak pool handle).
+pub(super) struct Pool {
+    pub(super) entry: EntryId,
+    pub(super) block: NonZeroU64,
+    pub(super) reclaimer: Option<Arc<dyn super::admission::CacheReclaimer>>,
+}
+
+/// Drop guard declared after [`Locked::state`] so its check runs only after
+/// the [`MutexGuard`] has been released, keeping the ledger unpoisoned if the
+/// out-of-change invariant assertion panics.
+struct PostUnlock<'a> {
+    ledger: &'a Ledger,
+    verify_alone: bool,
+}
+
+impl Drop for PostUnlock<'_> {
+    fn drop(&mut self) {
+        if !self.verify_alone || self.ledger.store.state.is_poisoned() {
+            return;
+        }
+        assert!(
+            self.ledger.store.changes.alone(),
+            "invariant violated: an allocation change recorded outside a change of its memory"
+        );
+    }
+}
+
+/// A view's hold of its store's state: every change of what the process
+/// allocated that one hold makes is journaled, net, as it ends
+/// (`memory::journal`), so no path that allocates or frees escapes the
+/// journal: in the change its thread has under way, or, a holder's drop
+/// letting its bytes go, in one of its own.
+pub(super) struct Locked<'a> {
+    /// Dropped first after [`Self::drop`] finishes, releasing the mutex
+    /// before `post_unlock` runs its invariant check.
+    state: MutexGuard<'a, State>,
+    /// Dropped second, once the mutex is unlocked.
+    post_unlock: PostUnlock<'a>,
+    /// The process's own figures as the hold began.
+    own: Own,
+}
+
+impl std::ops::Deref for Locked<'_> {
+    type Target = State;
+
+    fn deref(&self) -> &State {
+        &self.state
+    }
+}
+
+impl std::ops::DerefMut for Locked<'_> {
+    fn deref_mut(&mut self) -> &mut State {
+        &mut self.state
+    }
+}
+
+impl Drop for Locked<'_> {
+    /// A record outside any change is journaled as one of its own, the
+    /// state let go, and then panics: the ledger stays whole and
+    /// unpoisoned, so the violation reports itself. Where a panic under
+    /// this hold poisoned the ledger as the state was let go, that panic is
+    /// the report.
+    fn drop(&mut self) {
+        let (before, now) = (self.own, self.state.own());
+        if before == now {
+            return;
+        }
+        let changes = &self.post_unlock.ledger.store.changes;
+        let open = changes.open_here();
+        let number = open.unwrap_or_else(|| changes.begin(false).number);
+        self.state.journal.record(number, changes.now(), before, now);
+        self.post_unlock.verify_alone = open.is_none();
+    }
+}
+
+impl Ledger {
+    pub(super) fn state(&self) -> Locked<'_> {
+        self.hold(self.store.state.lock().expect("ledger lock poisoned"))
+    }
+
+    /// The state a release records in: every release is recorded, an
+    /// unwind's included, so a domain that panics leaves none of its bytes
+    /// held in the process's ledger. None where a panic under the lock
+    /// poisoned it: that panic is the report, and the release is not
+    /// recorded in a state the panic left half made. An invariant a release
+    /// finds violated panics, unwinding or not: during an unwind that
+    /// aborts the process, the one end for it, since the ledger outlives
+    /// the domain whose release found it wrong and would admit every later
+    /// load by it.
+    pub(super) fn unpoisoned(&self) -> Option<Locked<'_>> {
+        self.store.state.lock().ok().map(|state| self.hold(state))
+    }
+
+    fn hold<'a>(&'a self, state: MutexGuard<'a, State>) -> Locked<'a> {
+        let own = state.own();
+        Locked { state, post_unlock: PostUnlock { ledger: self, verify_alone: false }, own }
+    }
+}
+
+impl State {
+    /// The process's own figures in the store now.
+    pub(super) fn own(&self) -> Own {
+        Own { allocated: self.allocated, wired: self.wired }
+    }
+
+    /// The open granule pool of `class`, if opened.
+    pub(super) fn pool(&self, class: PoolClass) -> Option<&Pool> {
+        self.pools[class.index()].pool.as_ref()
+    }
+
+    /// Mutable access to the open granule pool of `class`, if opened.
+    pub(super) fn pool_mut(&mut self, class: PoolClass) -> Option<&mut Pool> {
+        self.pools[class.index()].pool.as_mut()
+    }
+
+    /// What one pressure event lowers the boundary by: the largest shrink unit
+    /// of the cache held in this store — the largest open pool's block where a
+    /// pool is open, or the largest non-pooled cache entry otherwise — capped
+    /// at the cache held.
+    ///
+    /// # Panics
+    /// Where pooled cache is held in a store whose pool of that class is not
+    /// open.
+    /// The store's block granularity: the largest open pool's block size, or
+    /// the largest non-pooled cache entry where no pool is open (`0` when
+    /// neither exists). Used as the allocation/reclaim granularity in
+    /// `Reading::pinned_reserve` even before the first block is filled.
+    pub(super) fn block_unit(&self) -> u64 {
+        for entry in self.held.values() {
+            if entry.bytes > 0 {
+                if let Some(class) = entry.holding.pool_class().filter(|_| entry.holding.pooled()) {
+                    assert!(
+                        self.pool(class).is_some(),
+                        "invariant violated: {:?} ({} bytes) held in a store whose {class:?} pool never opened",
+                        entry.holding,
+                        entry.bytes
+                    );
+                }
+            }
+        }
+        self.pools
+            .iter()
+            .filter_map(|slot| slot.pool.as_ref())
+            .map(|pool| pool.block.get())
+            .max()
+            .or_else(|| {
+                self.held
+                    .values()
+                    .filter(|entry| matches!(entry.holding, Holding::Cache(_)) && !entry.holding.pooled())
+                    .map(|entry| entry.bytes)
+                    .max()
+            })
+            .unwrap_or(0)
+    }
+
+    /// What one pressure event lowers B by: one block of the store's pool (or
+    /// largest non-pooled cache entry), bounded by the cache currently held.
+    pub(super) fn unit(&self) -> u64 {
+        self.block_unit().min(self.cache)
+    }
+
+    /// What pooled holdings of `class` hold: the granules the class's
+    /// pool's allocation serves.
+    fn pooled_held(&self, class: PoolClass) -> u64 {
+        self.pools[class.index()].held
+    }
+
+    /// The spare granules `class`'s pool allocating `allocated` holds: what
+    /// no pooled holding of its class holds of it.
+    pub(super) fn spare_at(&self, class: PoolClass, allocated: u64) -> u64 {
+        allocated.saturating_sub(self.pooled_held(class))
+    }
+
+    /// The free granules of the pool of `class`: its entry's bytes, none
+    /// before it opens.
+    pub(super) fn spare_of(&self, class: PoolClass) -> u64 {
+        self.pool(class).map_or(0, |pool| self.held[&pool.entry].bytes)
+    }
+
+    /// Keep `class`'s pool's entry holding its spare granules: what it
+    /// allocated that no pooled holding of its class holds. Called on every
+    /// change of either.
+    fn repool(&mut self, class: PoolClass) {
+        let Some(entry_id) = self.pool(class).map(|pool| pool.entry) else {
+            return;
+        };
+        let entry = self.held[&entry_id];
+        let spare = self.spare_at(class, entry.allocated);
+        if spare != entry.bytes {
+            self.count(Holding::Pool(class), entry.bytes, false);
+            self.count(Holding::Pool(class), spare, true);
+            self.entry(entry_id).bytes = spare;
+        }
+    }
+
+    /// `bytes` of the pool's granules a yield let go of: allocated still,
+    /// held no more, until the pool frees them (`entry_freed`), taken by a
+    /// claim in process or shed to a shortage. Only what the pool allocated
+    /// releases; none without a pool of `class`.
+    fn release_pooled(&mut self, class: PoolClass, bytes: u64, taken: bool) {
+        let Some(entry_id) = self.pool(class).map(|pool| pool.entry) else {
+            return;
+        };
+        let released = {
+            let entry = self.entry(entry_id);
+            let released = bytes.min(entry.allocated);
+            entry.allocated -= released;
+            entry.releasing += released;
+            if taken {
+                entry.releasing_taken += released;
+            }
+            released
+        };
+        self.releasing += released;
+        if taken {
+            self.taken += released;
+        }
+        self.repool(class);
+    }
+
+    /// Bytes currently releasing on `class`'s pool entry (0 before it opens).
+    pub(super) fn pool_releasing(&self, class: PoolClass) -> u64 {
+        self.pool(class).map_or(0, |pool| self.held[&pool.entry].releasing)
+    }
+
+    /// Reconcile any unreleasable residual `releasing` bytes on `class`'s pool
+    /// entry back into `allocated` (and spare pool granules via [`Self::repool`])
+    /// once its holder has finished shrinking and no asynchronous pool block
+    /// drop is in flight.
+    ///
+    /// Preserves `self.allocated` (`entry.allocated + entry.releasing`
+    /// unchanged), `self.releasing == sum(entry.releasing)`, and
+    /// `self.taken == sum(entry.releasing_taken)` so `self.shed` never leaks
+    /// across turns for granules remaining in partially-occupied pool blocks.
+    pub(super) fn reconcile_pool_releasing(&mut self, class: PoolClass) -> u64 {
+        let Some(entry_id) = self.pool(class).map(|pool| pool.entry) else {
+            return 0;
+        };
+        let (releasing, taken) = {
+            let entry = self.entry(entry_id);
+            (entry.releasing, entry.releasing_taken)
+        };
+        if releasing == 0 {
+            return 0;
+        }
+        let entry = self.entry(entry_id);
+        entry.releasing = 0;
+        entry.releasing_taken = 0;
+        entry.allocated += releasing;
+        self.released(releasing, taken);
+        self.holdings += 1;
+        self.byte_holdings += 1;
+        self.repool(class);
+        releasing
+    }
+
+    /// Exact inverse of [`Self::yields`] + [`Self::release_pooled`] for a pooled
+    /// cache entry (`CacheKind::Bank` / `CacheKind::Table`) whose physically
+    /// resident slots still back the pool: when a transient in-process claim
+    /// that logically took up to `max_bytes` from `id` has already freed its
+    /// memory (leaving free room beside `guarantee` and any `cap`), restore up
+    /// to `max_bytes` from `pool.releasing` back into `id` and `pool.allocated`
+    /// so the bank never shrinks and immediately regrows for a vanished debt.
+    ///
+    /// Preserves `self.allocated` (`pool.allocated + pool.releasing` unchanged),
+    /// `self.taken <= self.releasing`, and `held + shed + guarantee <= budget`.
+    pub(super) fn restore_pooled_claimed(&mut self, id: EntryId, max_bytes: u64, pinned: bool) -> u64 {
+        if max_bytes == 0 {
+            return 0;
+        }
+        let entry = *self.entry(id);
+        assert!(
+            matches!(entry.holding, Holding::Cache(_)) && entry.holding.pooled(),
+            "invariant violated: restore_pooled_claimed called on non-pooled holding {:?}",
+            entry.holding
+        );
+        let Some(class) = entry.holding.pool_class() else {
+            return 0;
+        };
+        let Some(pool_id) = self.pool(class).map(|pool| pool.entry) else {
+            return 0;
+        };
+        let Some(folded) = self.folded else {
+            return 0;
+        };
+        let estimate = self.estimate_at(folded.read);
+        let budget = if pinned {
+            estimate.pinned_budget()
+        } else {
+            estimate.budget()
+        };
+        let used = estimate.held().saturating_add(estimate.shed());
+        let free_room = budget.saturating_sub(used.saturating_add(estimate.guarantee()));
+        let cap_room = estimate.cap().map_or(u64::MAX, |cap| cap.saturating_sub(used));
+        let room = free_room.min(cap_room);
+        let pool_releasing = self.entry(pool_id).releasing;
+        let restorable = max_bytes.min(room).min(pool_releasing);
+        if restorable == 0 {
+            return 0;
+        }
+        self.resize(id, entry.bytes + restorable);
+        let claimed = &mut self.entry(id).claimed;
+        *claimed = claimed.saturating_sub(restorable);
+        self.release_from_entry(pool_id, restorable);
+        self.entry(pool_id).allocated += restorable;
+        self.repool(class);
+        restorable
+    }
+
+    /// Account for `bytes` of entry `id`'s `releasing` bytes being freed or
+    /// restored: what claims took from this entry goes first, as they allocate
+    /// it only once freed.
+    pub(super) fn release_from_entry(&mut self, id: EntryId, bytes: u64) {
+        let entry = self.entry(id);
+        let taken = bytes.min(entry.releasing_taken);
+        entry.releasing -= bytes;
+        entry.releasing_taken -= taken;
+        self.released(bytes, taken);
+    }
+
+    /// `releasing` bytes (of which `taken` were taken by claims in process)
+    /// left `self.releasing`.
+    pub(super) fn released(&mut self, releasing: u64, taken: u64) {
+        self.releasing -= releasing;
+        self.taken -= taken;
+    }
+
+    /// Highest live per-byte [`Value`] across held `CacheKind::Bank` entries
+    /// (seconds saved per byte held), or [`Value::NONE`] when unvalued.
+    pub(super) fn bank_value(&self) -> Value {
+        self.held
+            .values()
+            .filter(|entry| entry.bytes > 0 && entry.holding == Holding::Cache(CacheKind::Bank))
+            .map(|entry| entry.value)
+            .max()
+            .unwrap_or(Value::NONE)
+    }
+
+    /// Whether idle `CacheKind::GraphSlots` should yield to `CacheKind::Bank`
+    /// growth: true when the bank's value per byte meets or exceeds idle graph
+    /// slots' rebuild value per byte (or when graph slots are unvalued).
+    pub(super) fn graph_slots_yield_to_bank(&self) -> bool {
+        self.cache_kind_yields_to_bank(CacheKind::GraphSlots)
+    }
+
+    /// Whether retained `CacheKind::Prefix` cache should yield to
+    /// `CacheKind::Bank` growth under the ledger's per-byte `Value` comparison:
+    /// true when the bank's value per byte meets or exceeds the prefix cache's
+    /// value per byte (or when prefix cache is unvalued), preserving hot
+    /// prefix entries while preventing lower-value cold prefixes from stealing
+    /// slots from an actively streaming expert bank.
+    pub(super) fn prefix_yields_to_bank(&self) -> bool {
+        self.cache_kind_yields_to_bank(CacheKind::Prefix)
+    }
+
+    fn cache_kind_yields_to_bank(&self, other: CacheKind) -> bool {
+        let mut bank: Option<Value> = None;
+        let mut target: Option<Value> = None;
+        for entry in self.held.values() {
+            if entry.bytes == 0 {
+                continue;
+            }
+            match entry.holding {
+                Holding::Cache(CacheKind::Bank) => {
+                    bank = Some(bank.map_or(entry.value, |cur| cur.max(entry.value)));
+                }
+                Holding::Cache(kind) if kind == other => {
+                    target = Some(target.map_or(entry.value, |cur| cur.max(entry.value)));
+                }
+                _ => {}
+            }
+        }
+        // Prefer the victim-specific marginal value of the bank's growth into
+        // `other`'s actual releasable bytes over the average value of its
+        // already-held hot slots.
+        let marginal = match other {
+            CacheKind::GraphSlots => self.bank_marginal_graph_slots,
+            CacheKind::Prefix => self.bank_marginal_prefix,
+            _ => None,
+        };
+        let bank = marginal.or(bank);
+        match (bank, target) {
+            (Some(bank), Some(target)) => target <= bank,
+            (None, Some(target)) => target == Value::NONE,
+            _ => true,
+        }
+    }
+
+    /// What `sequence`'s state is worth per byte: its reservation's
+    /// ([`Reservation::value`]), none where its holder never valued it.
+    pub(super) fn value_of(&self, sequence: RequestId) -> Value {
+        self.held
+            .values()
+            .filter(|entry| entry.holding == Holding::Committed(CommittedKind::Request(sequence)))
+            .map(|entry| entry.value)
+            .min()
+            .unwrap_or(Value::NONE)
+    }
+
+    /// Add `bytes` to the totals of `holding`, or take them away.
+    fn count(&mut self, holding: Holding, bytes: u64, add: bool) {
+        self.holdings += 1;
+        self.byte_holdings += 1;
+        let apply = |total: &mut u64| {
+            *total = if add {
+                total.checked_add(bytes).expect("a store's bytes fit u64")
+            } else {
+                total.checked_sub(bytes).expect("a total holds its entries")
+            }
+        };
+        match holding {
+            Holding::Committed(kind) => {
+                apply(&mut self.committed);
+                if let CommittedKind::Request(sequence) = kind {
+                    let held = self.state_of.entry(sequence).or_default();
+                    apply(held);
+                    if *held == 0 {
+                        self.state_of.remove(&sequence);
+                    }
+                }
+            }
+            Holding::Cache(kind) => {
+                apply(&mut self.cache);
+                apply(&mut self.cache_of[kind.index()]);
+            }
+            Holding::Pool(_) => {
+                apply(&mut self.cache);
+                apply(&mut self.cache_of[CacheKind::Spare.index()]);
+            }
+        }
+        if let Some(class) = holding.pool_class().filter(|_| holding.pooled()) {
+            apply(&mut self.pools[class.index()].held);
+            self.repool(class);
+        }
+    }
+
+    /// A new entry of `bytes`, none of them allocated yet.
+    pub(super) fn insert(&mut self, holding: Holding, bytes: u64) -> EntryId {
+        let id = self.next;
+        self.next += 1;
+        self.held.insert(
+            id,
+            Entry {
+                holding,
+                bytes,
+                allocated: 0,
+                wired: 0,
+                releasing: 0,
+                releasing_taken: 0,
+                claimed: 0,
+                reserved_floor: 0,
+                value: Value::NONE,
+            },
+        );
+        self.count(holding, bytes, true);
+        id
+    }
+
+    /// Entry `id`'s holder has `allocated` of its bytes allocated now, the
+    /// store's total with it.
+    pub(super) fn allocate(&mut self, id: EntryId, allocated: u64) {
+        self.holdings += 1;
+        self.byte_holdings += 1;
+        let entry = *self.entry(id);
+        match entry.holding {
+            Holding::Pool(_) => {}
+            holding => {
+                assert!(
+                    !holding.pooled() || allocated == 0,
+                    "invariant violated: {holding:?} allocates its own bytes; the pool's entry allocates its granules"
+                );
+                assert!(allocated <= entry.bytes, "invariant violated: an entry's holder allocates {allocated} of its {} bytes", entry.bytes);
+            }
+        }
+        assert!(
+            entry.wired <= allocated + entry.releasing,
+            "invariant violated: an entry allocates {allocated} bytes beside {} releasing, short of its {} wired",
+            entry.releasing,
+            entry.wired
+        );
+        self.allocated = (self.allocated - entry.allocated).checked_add(allocated).expect("a store's bytes fit u64");
+        self.high_water = self.high_water.max(self.allocated);
+        self.entry(id).allocated = allocated;
+        if let Holding::Pool(class) = entry.holding {
+            self.repool(class);
+        }
+    }
+
+    pub(super) fn entry(&mut self, id: EntryId) -> &mut Entry {
+        self.held.get_mut(&id).expect("a holder's entry is in its ledger")
+    }
+
+    /// Cache entry `id` yields `bytes` to a claim in process, or to a
+    /// shortage. Pooled cache yielding to a pooled claim (`within`) moves
+    /// only what is held: the granules stay the pool's allocation, and the
+    /// claim holds them next. Otherwise the bytes are held no more and
+    /// stay allocated, releasing, until Seismic frees them through the
+    /// entry that allocated them (`entry_freed`): the pool's, for pooled
+    /// cache. So the reading counts them the process's, and nothing
+    /// allocates them twice: a claim allocates its bytes only as these are
+    /// freed ([`Estimate::allocatable`]).
+    pub(super) fn yields(&mut self, id: EntryId, bytes: u64, within: bool, taken: bool) {
+        let holding = self.entry(id).holding;
+        match holding {
+            // Spare granules are what no holding holds: the claim's own
+            // bytes take them as it is held.
+            Holding::Pool(_) if within => return,
+            Holding::Pool(class) => return self.release_pooled(class, bytes, taken),
+            Holding::Cache(_) if holding.pooled() => {
+                let has = self.entry(id).bytes;
+                self.resize(id, has - bytes);
+                if taken && !within {
+                    self.entry(id).claimed += bytes;
+                }
+                if let (false, Some(class)) = (within, holding.pool_class()) {
+                    self.release_pooled(class, bytes, taken);
+                }
+                return;
+            }
+            Holding::Cache(_) => {}
+            Holding::Committed(_) => unreachable!("only cache yields to a claim"),
+        }
+        let entry = self.entry(id);
+        entry.bytes -= bytes;
+        entry.allocated -= bytes;
+        entry.releasing += bytes;
+        let holding = entry.holding;
+        self.count(holding, bytes, false);
+        self.releasing += bytes;
+        if taken {
+            self.entry(id).releasing_taken += bytes;
+            self.taken += bytes;
+        }
+    }
+
+    /// Resize entry `id` to `bytes`, its totals with it, what its holder
+    /// allocated past them freed.
+    pub(super) fn resize(&mut self, id: EntryId, bytes: u64) {
+        let entry = *self.entry(id);
+        if entry.allocated > bytes {
+            self.allocate(id, bytes);
+        }
+        self.count(entry.holding, entry.bytes, false);
+        self.count(entry.holding, bytes, true);
+        let entry = self.entry(id);
+        entry.bytes = bytes;
+        entry.reserved_floor = entry.reserved_floor.min(bytes);
+    }
+
+    /// Entry `from`'s bytes, and what of them is allocated, join committed
+    /// entry `into` of the same kind.
+    pub(super) fn merge(&mut self, from: EntryId, into: EntryId) {
+        let from = self.held.remove(&from).expect("a taken entry is in its ledger");
+        let into = self.entry(into);
+        into.bytes += from.bytes;
+        into.allocated += from.allocated;
+        into.wired += from.wired;
+    }
+
+    /// Entry `id` turns `holding`, its bytes kept.
+    pub(super) fn turn(&mut self, id: EntryId, holding: Holding) {
+        let entry = *self.entry(id);
+        assert_eq!(
+            (entry.holding.pooled(), entry.holding.pool_class()),
+            (holding.pooled(), holding.pool_class()),
+            "invariant violated: {:?} turns {holding:?}, in or out of its pool",
+            entry.holding
+        );
+        self.count(entry.holding, entry.bytes, false);
+        self.count(holding, entry.bytes, true);
+        let entry = self.entry(id);
+        entry.holding = holding;
+        if !matches!(holding, Holding::Committed(_)) {
+            entry.reserved_floor = 0;
+        }
+    }
+
+    /// Entry `id` was let go: its bytes are free.
+    pub(super) fn release(&mut self, id: EntryId) {
+        for slot in &mut self.pools {
+            if slot.pool.as_ref().is_some_and(|pool| pool.entry == id) {
+                slot.pool = None;
+            }
+        }
+        self.reclaim.remove(&id);
+        let entry = self.held.remove(&id).expect("a holder's entry is in its ledger");
+        self.allocated -= entry.allocated + entry.releasing;
+        self.wired -= entry.wired;
+        self.released(entry.releasing, entry.releasing_taken);
+        self.grants.remove(&id);
+        self.count(entry.holding, entry.bytes, false);
+        // A reservation gives what it drew of a request slot back to it;
+        // the granules stay the pool's, so nothing allocated moves.
+        if let Some((slot, drawn)) = self.lent.remove(&id).filter(|(slot, _)| self.held.contains_key(slot)) {
+            let has = self.held[&slot].bytes;
+            self.resize(slot, has + drawn);
+        }
+    }
+
+    /// What `holding` may hold anew beside what is held: free room, and for
+    /// a pooled holding the spare granules of its class's pool too, which it
+    /// holds in place.
+    pub(super) fn room_for(&self, store: &seismic::StoreIdentity, holding: Holding, bytes: u64) -> u64 {
+        let pool = holding.pool_class().filter(|_| holding.pooled()).and_then(|class| self.pool(class));
+        let spare = pool.map_or(0, |pool| self.held[&pool.entry].bytes);
+        self.free_for(self.reading(store, None), holding, bytes).saturating_add(spare)
+    }
+}

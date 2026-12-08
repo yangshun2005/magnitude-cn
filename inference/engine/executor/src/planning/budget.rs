@@ -1,0 +1,1104 @@
+//! The single memory budget owner for static catalog assessment, device-free
+//! load preview, and opened-device planning / loading, together with the
+//! load's once-decided [`PlanForm`].
+//!
+//! Every fit, room, and host-left calculation goes exclusively through
+//! [`AssessmentMemoryCharge::store_demands`] against one [`MemoryBudget`]:
+//! - [`MemoryBudget::stable`]: structural capacity (`available == capacity`),
+//!   used only by cached static catalog assessment.
+//! - [`MemoryBudget::live_status`]: live headroom from a `seismic::Status`
+//!   snapshot (`FitMode::Live`), used by device-free load preview.
+//! - [`MemoryBudget::live_ledger`]: live headroom from an opened device's
+//!   settled `DeviceReading` and `DeviceLedgers` (`room_after` + `held`), used
+//!   by opened-device Prepare and Load.
+//! - [`MemoryBudget::fixed`]: synthetic budget for unit tests.
+
+use super::{AssessmentFit, AssessmentFitVerdict, AssessmentMemoryCharge, ExecutionPlanDraft, PlannedDevice, StoreDemands};
+use crate::assessment::DomainFit;
+use crate::memory::ledger::{DeviceLedgers, DeviceReading};
+use crate::platform::{DomainRole, Fit, FitMode, SelectedDevice};
+use crate::PlanError;
+use seismic::{Contract, DeviceTopology, Executor, Status, StoreId};
+use serde::{Deserialize, Serialize};
+use std::num::NonZeroU64;
+
+/// Whether a load holds its model's experts whole-resident or streams them
+/// through an expert bank.
+///
+/// Decided once at load preview against [`MemoryBudget::live_status`], stamped
+/// onto `ExecutionManifest`, included in `prepared_key`, and honored without
+/// toggling across Prepare and Load.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum PlanForm {
+    /// Experts held whole (either in a whole bank or as resident weights).
+    Whole,
+    /// Experts streamed through an expert bank sized to live memory.
+    Streamed,
+}
+
+/// Memory budget for one physical store.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StoreBudget {
+    /// Store identity in the topology (`None` only for synthetic
+    /// [`MemoryBudget::fixed`] budgets).
+    pub store: Option<StoreId>,
+    pub role: DomainRole,
+    pub capacity: u64,
+    pub available: u64,
+}
+
+/// A whole plan's fit against a [`MemoryBudget`]: the device allocation
+/// store's available room, what the plan requires there, and how far the plan
+/// is short and in which store role (with that limiting store's exact
+/// `required` and `available`), if it does not fit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WholeFit {
+    /// Device allocation store available room.
+    pub available: u64,
+    /// Device allocation store bytes required by the plan.
+    pub needed: u64,
+    /// Deficit in the limiting store, or `None` when the plan fits.
+    pub short: Option<NonZeroU64>,
+    /// Role of the limiting store when `short` is `Some`.
+    pub limiting: Option<DomainRole>,
+    /// Required bytes in the limiting store (or device store when fitting).
+    pub limiting_required: u64,
+    /// Available bytes in the limiting store (or device store when fitting).
+    pub limiting_available: u64,
+}
+
+/// The single memory budget owner shared by static assessment, device-free
+/// load preview, and opened-device planning.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MemoryBudget {
+    /// The executor's device allocation store. On unified memory (Metal, CPU),
+    /// host RAM is this store and `host` is `None`.
+    pub device: StoreBudget,
+    /// Separate host RAM store on split (discrete GPU) topologies; `None` on
+    /// unified memory.
+    pub host: Option<StoreBudget>,
+    /// Physical host RAM budget on unified Metal where `device` is bounded by
+    /// the wired GPU working-set ceiling (`HostGrant::Wired`). Enforces
+    /// `device + host <= unified_host_ram` beside `device <= self.device` so
+    /// unwired Rust host heap (`host_bytes`) is charged against host RAM
+    /// supply rather than Metal's wired ceiling.
+    pub unified_host_ram: Option<StoreBudget>,
+    /// Live immediate-supply wired headroom (`immediate_supply - pinned_reserve`,
+    /// excluding `cold_reclaimable`) on unified Metal (`HostGrant::Wired`).
+    /// Used by [`Self::for_streamable_whole`] so a streamable MoE never locks
+    /// all experts permanently into wired RAM by spending other apps'
+    /// compressed/swapped pages (`cold_reclaimable`) when it can stream cleanly
+    /// within immediate supply. `None` on static budgets and non-wired stores.
+    wired_immediate_available: Option<u64>,
+    /// Worker process's already-resident untracked host footprint
+    /// (`phys_footprint - ledger_allocated`) at the reading, bounded per
+    /// charge to the subset of `host_process` that can already be resident
+    /// (`runtime + vocabulary`, plus `programs` once [`Self::programs_prepared`])
+    /// so post-open allocations (`programs`, sealed/bound graphs, host tables)
+    /// are never erased and phantom headroom is never fabricated.
+    own_host_credit: u64,
+    /// Whether `prepare_programs` has already loaded native kernels into this
+    /// process, allowing [`Self::own_host_credit`] to overlap with
+    /// `HostProcessBytes::programs`.
+    programs_prepared: bool,
+    /// Maximum size of a single device allocation (`executor.limits().max_allocation`).
+    /// Every single allocation (workspace arena, prefill arena, weight tensor,
+    /// state slab, graph slot buffer, upload staging) must fit within this ceiling.
+    pub max_allocation_bytes: u64,
+}
+
+impl MemoryBudget {
+    /// Static capacity budget (`FitMode::Stable`, `available == capacity`).
+    ///
+    /// Used only by cached static catalog assessment.
+    pub fn stable(
+        topology: &DeviceTopology,
+        executor: &Executor,
+        status: &Status,
+    ) -> Result<Self, PlanError> {
+        Self::from_fit(topology, executor, status, FitMode::Stable)
+    }
+
+    /// Static capacity budget for a planned device at its selection reading.
+    pub fn of_stable(device: &PlannedDevice) -> Result<Self, PlanError> {
+        Self::stable(device.topology(), device.executor(), device.status())
+    }
+
+    /// Static capacity budget for a selected device at its selection reading.
+    pub fn of_selected_stable(selected: &SelectedDevice) -> Result<Self, PlanError> {
+        Self::stable(&selected.reading.topology, &selected.info, &selected.reading.status)
+    }
+
+    /// Live headroom budget from a device-free `Status` snapshot
+    /// (`FitMode::Live`: `host.supply.total()` bounded by `grant_left`).
+    ///
+    /// Used by device-free Load Preview.
+    pub fn live_status(
+        topology: &DeviceTopology,
+        executor: &Executor,
+        status: &Status,
+    ) -> Result<Self, PlanError> {
+        Self::from_fit(topology, executor, status, FitMode::Live)
+    }
+
+    /// Live headroom budget for a selected device at its selection reading.
+    pub fn of_selected_live(selected: &SelectedDevice) -> Result<Self, PlanError> {
+        Self::live_status(&selected.reading.topology, &selected.info, &selected.reading.status)
+    }
+
+    /// Live headroom budget from an opened device's settled `DeviceReading`
+    /// and `DeviceLedgers`: `reading.room_after(ledgers).device.room() + held`
+    /// (and host room on split GPUs).
+    ///
+    /// `held` is device bytes the load already holds that the charges it prices
+    /// count too (e.g. `AttestedPrograms::DEVICE_BYTES` during `finalize_readout`).
+    pub fn live_ledger(
+        topology: &DeviceTopology,
+        executor: &Executor,
+        reading: &DeviceReading,
+        ledgers: &DeviceLedgers,
+        held: u64,
+    ) -> Self {
+        let at = reading.room_after(ledgers);
+        let host_ram = topology.host_ram().id();
+        let unified_host = DomainRole::of(topology, executor, host_ram) == DomainRole::Allocation;
+        let device_path = (!unified_host).then(|| {
+            executor
+                .paths(Contract::DeviceOnly)
+                .first()
+                .and_then(|id| topology.access_path(*id))
+                .expect("invariant violated: executor has no device storage path")
+        });
+        let device_store = device_path.map_or(host_ram, |path| path.store());
+        let device_available = if at.device.is_unwired_unified_host() {
+            at.device.unwired_uma_settlement_room().saturating_add(held)
+        } else {
+            at.device.room().saturating_add(held)
+        };
+        let device_capacity = match device_path.and_then(|path| path.grant()) {
+            Some(grant) => at.device.capacity().min(grant.bytes.value).max(device_available),
+            None => at.device.capacity(),
+        };
+        let device = StoreBudget {
+            store: Some(device_store),
+            role: DomainRole::Allocation,
+            capacity: device_capacity,
+            available: device_available,
+        };
+        let host = if unified_host {
+            None
+        } else {
+            let h = at
+                .host
+                .as_ref()
+                .expect("invariant violated: split store demands require a host room reading");
+            Some(StoreBudget {
+                store: Some(host_ram),
+                role: DomainRole::Staging,
+                capacity: h.capacity(),
+                available: h.pinned_room(),
+            })
+        };
+        let unified_host_ram = (unified_host && at.device.wired_limit().is_some()).then(|| {
+            let host_available = at.device.host_room().saturating_add(held);
+            StoreBudget {
+                store: Some(host_ram),
+                role: DomainRole::Allocation,
+                capacity: at.device.host_capacity().max(host_available),
+                available: host_available,
+            }
+        });
+        let wired_immediate_available = (unified_host && at.device.wired_limit().is_some())
+            .then(|| at.device.pinned_room().saturating_add(held).min(device_available));
+        let max_allocation_bytes = executor.limits().max_allocation.bytes();
+        Self {
+            device,
+            host,
+            unified_host_ram,
+            wired_immediate_available,
+            own_host_credit: 0,
+            programs_prepared: false,
+            max_allocation_bytes,
+        }
+    }
+
+    /// Synthetic budget with fixed device (and optional host) bytes, for unit
+    /// tests.
+    pub fn fixed(device: u64, host: Option<u64>) -> Self {
+        Self {
+            device: StoreBudget {
+                store: None,
+                role: DomainRole::Allocation,
+                capacity: device,
+                available: device,
+            },
+            host: host.map(|bytes| StoreBudget {
+                store: None,
+                role: DomainRole::Staging,
+                capacity: bytes,
+                available: bytes,
+            }),
+            unified_host_ram: None,
+            wired_immediate_available: None,
+            own_host_credit: 0,
+            programs_prepared: false,
+            max_allocation_bytes: device,
+        }
+    }
+
+    /// Override the single-allocation ceiling for unit tests.
+    pub fn with_max_allocation_bytes(mut self, bytes: u64) -> Self {
+        self.max_allocation_bytes = bytes;
+        self
+    }
+
+    /// Attach a physical host RAM budget for unified Metal tests where the
+    /// wired GPU ceiling (`self.device`) lies below host RAM supply.
+    pub fn with_unified_host_ram(mut self, bytes: u64) -> Self {
+        self.unified_host_ram = Some(StoreBudget {
+            store: self.device.store,
+            role: DomainRole::Allocation,
+            capacity: bytes,
+            available: bytes,
+        });
+        self
+    }
+
+    /// Credit the worker process's already-resident untracked host footprint
+    /// (`phys_footprint - ledger_allocated`) back onto the host-RAM budget
+    /// (clamped to `capacity` and bounded per charge to the subset of
+    /// `host_process` that can already be resident at this phase). At live
+    /// load (`device opened`), OS `supply` already excludes the worker's own
+    /// resident host memory, while `AssessmentMemoryCharge::host_bytes()`
+    /// accounts for the worker's total host memory rather than only its
+    /// post-open delta.
+    ///
+    /// - Before `prepare_programs`, caps the credit at
+    ///   `host_process.runtime + host_process.vocabulary` so not-yet-allocated
+    ///   `host_process.programs`, sealed/bound graphs, and host tables are
+    ///   never erased, and excess process RSS never fabricates headroom.
+    /// - On wired-ceiling unified Metal (`self.unified_host_ram.is_some()`),
+    ///   credits `unified_host_ram.available` without altering the Metal wired
+    ///   ceiling (`self.device`).
+    /// - On unwired unified memory (`self.host.is_none()` and
+    ///   `self.unified_host_ram.is_none()`, e.g. Linux/Windows CUDA or Vulkan
+    ///   UMA), `self.device` IS host RAM, so credits `self.device.available`.
+    /// - On split discrete GPUs (`self.host.is_some()`), leaves `self.device`
+    ///   (VRAM) untouched.
+    pub fn credit_own_host_footprint(mut self, own_untracked: u64) -> Self {
+        if self.unified_host_ram.is_some() || self.host.is_none() {
+            self.own_host_credit = own_untracked;
+        }
+        self
+    }
+
+    /// [`Self::credit_own_host_footprint`] after `prepare_programs` has
+    /// already loaded native kernels into this process, so `own_untracked`
+    /// may also overlap with `HostProcessBytes::programs` (while still never
+    /// erasing not-yet-allocated sealed/bound graphs or host tables).
+    pub fn credit_prepared_host_footprint(mut self, own_untracked: u64) -> Self {
+        self.programs_prepared = true;
+        self.credit_own_host_footprint(own_untracked)
+    }
+
+    fn effective_host_credit(&self, charge: &AssessmentMemoryCharge) -> u64 {
+        if self.own_host_credit == 0 {
+            return 0;
+        }
+        let process = charge.bounds.host_process;
+        let resident_baseline = process
+            .runtime
+            .saturating_add(process.vocabulary)
+            .saturating_add(if self.programs_prepared { process.programs } else { 0 });
+        self.own_host_credit.min(resident_baseline)
+    }
+
+    fn credited_for(&self, charge: &AssessmentMemoryCharge) -> Self {
+        let credit = self.effective_host_credit(charge);
+        if credit == 0 {
+            return *self;
+        }
+        let mut credited = *self;
+        if let Some(ram) = credited.unified_host_ram.as_mut() {
+            ram.available = ram.available.saturating_add(credit).min(ram.capacity);
+        } else if credited.host.is_none() {
+            credited.device.available = credited
+                .device
+                .available
+                .saturating_add(credit)
+                .min(credited.device.capacity);
+        }
+        credited
+    }
+
+    /// Structural capacity of the device allocation store.
+    pub fn capacity(&self) -> u64 {
+        self.device.capacity
+    }
+
+    /// Available bytes in the device allocation store.
+    pub fn available(&self) -> u64 {
+        self.device.available
+    }
+
+    /// Remaining spare bytes in the device allocation store beside
+    /// `committed_device_bytes`: uses `capacity` under [`Self::stable`]
+    /// (static catalog) and actual live available room under
+    /// [`Self::live_status`] / [`Self::live_ledger`] (live admission).
+    pub fn device_spare_budget(&self, committed_device_bytes: u64) -> u64 {
+        self.device.available.saturating_sub(committed_device_bytes)
+    }
+
+    fn from_fit(
+        topology: &DeviceTopology,
+        executor: &Executor,
+        status: &Status,
+        mode: FitMode,
+    ) -> Result<Self, PlanError> {
+        let fit = Fit::new(topology, status);
+        let host_ram = topology.host_ram().id();
+        let unified_host = DomainRole::of(topology, executor, host_ram) == DomainRole::Allocation;
+        let device_placement = fit
+            .placement(executor, Contract::DeviceOnly)
+            .map_err(|error| PlanError::ResourcePlanning(error.to_string()))?;
+        let device_store = if unified_host {
+            host_ram
+        } else {
+            executor
+                .paths(Contract::DeviceOnly)
+                .first()
+                .and_then(|id| topology.access_path(*id))
+                .map(|path| path.store())
+                .ok_or_else(|| {
+                    PlanError::ResourcePlanning("executor has no device storage path".into())
+                })?
+        };
+        let wired_reserve = if unified_host && executor.backend() == seismic::BackendName::Metal {
+            status.sample.host.reclaim_band.min(device_placement.stable_bytes)
+        } else {
+            0
+        };
+        let device_capacity = device_placement.stable_bytes.saturating_sub(wired_reserve);
+        let device_available = match mode {
+            FitMode::Stable => device_capacity,
+            FitMode::Live => {
+                let mut live = device_placement.ceiling_bytes.min(device_capacity);
+                if unified_host && executor.backend() == seismic::BackendName::Metal {
+                    if let Some(wired) = status.sample.host.wired {
+                        let limit = match wired.limit {
+                            seismic::WiredLimit::OsDefault => device_placement.stable_bytes,
+                            seismic::WiredLimit::Set(bytes) => bytes.min(device_placement.stable_bytes),
+                        };
+                        let reserve = status.sample.host.reclaim_band.min(limit);
+                        live = live.min(limit.saturating_sub(wired.wire_count).saturating_sub(reserve));
+                    }
+                }
+                live
+            }
+        };
+        let device = StoreBudget {
+            store: Some(device_store),
+            role: DomainRole::Allocation,
+            capacity: device_capacity,
+            available: device_available,
+        };
+        let host = if unified_host {
+            None
+        } else {
+            let host_fit = fit
+                .store(host_ram)
+                .map_err(|error| PlanError::ResourcePlanning(error.to_string()))?;
+            let host_available = match mode {
+                FitMode::Stable => host_fit.capacity_bytes,
+                FitMode::Live => crate::memory::supply::Reading::host(&status.sample.host).pinned_headroom(0, 0),
+            };
+            Some(StoreBudget {
+                store: Some(host_ram),
+                role: DomainRole::Staging,
+                capacity: host_fit.capacity_bytes,
+                available: host_available,
+            })
+        };
+        let unified_host_ram = if unified_host && executor.backend() == seismic::BackendName::Metal {
+            let host_fit = fit
+                .store(host_ram)
+                .map_err(|error| PlanError::ResourcePlanning(error.to_string()))?;
+            let host_available = match mode {
+                FitMode::Stable => host_fit.capacity_bytes,
+                FitMode::Live => host_fit.headroom_bytes,
+            };
+            Some(StoreBudget {
+                store: Some(host_ram),
+                role: DomainRole::Allocation,
+                capacity: host_fit.capacity_bytes,
+                available: host_available,
+            })
+        } else {
+            None
+        };
+        let wired_immediate_available = match mode {
+            FitMode::Stable => None,
+            FitMode::Live => (unified_host
+                && executor.backend() == seismic::BackendName::Metal
+                && status.sample.host.wired.is_some())
+            .then(|| {
+                crate::memory::supply::Reading::host(&status.sample.host)
+                    .pinned_headroom(0, 0)
+                    .min(device_available)
+            }),
+        };
+        let max_allocation_bytes = executor.limits().max_allocation.bytes();
+        Ok(Self {
+            device,
+            host,
+            unified_host_ram,
+            wired_immediate_available,
+            own_host_credit: 0,
+            programs_prepared: false,
+            max_allocation_bytes,
+        })
+    }
+
+    /// Budget for deciding whether a streamable MoE should lock all experts
+    /// permanently as `PlanForm::Whole` instead of streaming (`PlanForm::Streamed`).
+    ///
+    /// On unified-memory Metal (`unified_host_ram.is_some()`):
+    /// - On live wired-ceiling Metal (`HostGrant::Wired`), bounds
+    ///   `device.available` to immediate host supply minus XNU's active
+    ///   reclaim band (`wired_immediate_available`, excluding
+    ///   `cold_reclaimable`) so a streamable MoE never wires permanently into
+    ///   other apps' compressed/swapped pages.
+    /// - Enforces the combined unified footprint (`device + host`, including
+    ///   post-open compiled Metal programs, sealed/bound graphs, and host
+    ///   tables) against `device.available` by collapsing `unified_host_ram`
+    ///   (without crediting unwired `own_host_credit` onto the Metal wired
+    ///   ceiling), so a streamable MoE whose `device` alone fits by only a few
+    ///   MiB while `device + host` exceeds `device.available` cleanly rejects
+    ///   `Resident` (`resident_short = Some(...)`) and selects `Streamed`
+    ///   instead of failing `target import in host-ram`.
+    ///
+    /// Unchanged on split discrete GPUs (`host.is_some()`) and unwired unified
+    /// stores (which already enforce `device + host <= device.available`).
+    pub fn for_streamable_whole(&self) -> Self {
+        let mut bounded = *self;
+        if let Some(imm) = self.wired_immediate_available {
+            bounded.device.available = bounded.device.available.min(imm);
+        }
+        if bounded.unified_host_ram.is_some() {
+            bounded.unified_host_ram = None;
+            bounded.own_host_credit = 0;
+        }
+        bounded
+    }
+
+    /// Full per-store fit of `charge` against this budget via the single
+    /// [`AssessmentMemoryCharge::store_demands`] decomposition.
+    pub fn fit(
+        &self,
+        topology: &DeviceTopology,
+        executor: &Executor,
+        charge: &AssessmentMemoryCharge,
+    ) -> Result<AssessmentFit, PlanError> {
+        let demands = charge
+            .store_demands(topology, executor)
+            .map_err(PlanError::ResourcePlanning)?;
+        self.fit_assessment_demands(topology, executor, charge, demands)
+    }
+
+    /// Full per-store fit of a whole-resident `charge` (including serving-only
+    /// elastic `idle_class_demand` at `charge.held_pass`, even at `places == 1`)
+    /// against this budget via [`AssessmentMemoryCharge::resident_store_demands`].
+    pub fn fit_resident(
+        &self,
+        topology: &DeviceTopology,
+        executor: &Executor,
+        charge: &AssessmentMemoryCharge,
+    ) -> Result<AssessmentFit, PlanError> {
+        let demands = charge
+            .resident_store_demands(topology, executor, true)
+            .map_err(PlanError::ResourcePlanning)?;
+        self.fit_assessment_demands(topology, executor, charge, demands)
+    }
+
+    fn fit_assessment_demands(
+        &self,
+        topology: &DeviceTopology,
+        executor: &Executor,
+        charge: &AssessmentMemoryCharge,
+        demands: StoreDemands,
+    ) -> Result<AssessmentFit, PlanError> {
+        let budget = self.credited_for(charge);
+        let domain_fit = |budget: StoreBudget, store: StoreId, required: u64| -> Result<DomainFit, PlanError> {
+            let remaining_bytes = if required <= budget.available {
+                i64::try_from(budget.available - required)
+                    .map_err(|_| PlanError::Arithmetic("fit remainder exceeds i64"))?
+            } else {
+                -i64::try_from(required - budget.available)
+                    .map_err(|_| PlanError::Arithmetic("fit deficit exceeds i64"))?
+            };
+            Ok(DomainFit {
+                role: budget.role,
+                domain: store,
+                capacity_bytes: budget.available,
+                required_bytes: required,
+                remaining_bytes,
+            })
+        };
+        let host_ram = topology.host_ram().id();
+        let domains = match demands {
+            StoreDemands::Unified { device, host } => {
+                let store = budget.device.store.unwrap_or(host_ram);
+                let total = device.saturating_add(host);
+                match budget.unified_host_ram {
+                    Some(ram) => {
+                        let wired_margin = i128::from(budget.device.available) - i128::from(device);
+                        let ram_margin = i128::from(ram.available) - i128::from(total);
+                        if wired_margin <= ram_margin {
+                            vec![domain_fit(budget.device, store, device)?]
+                        } else {
+                            vec![domain_fit(ram, store, total)?]
+                        }
+                    }
+                    None => vec![domain_fit(budget.device, store, total)?],
+                }
+            }
+            StoreDemands::Split { device, host } => {
+                let device_store = match budget.device.store {
+                    Some(store) => store,
+                    None => executor
+                        .paths(Contract::DeviceOnly)
+                        .first()
+                        .and_then(|id| topology.access_path(*id))
+                        .map(|path| path.store())
+                        .ok_or_else(|| {
+                            PlanError::ResourcePlanning("executor has no device storage path".into())
+                        })?,
+                };
+                let mut domains = vec![domain_fit(budget.device, device_store, device)?];
+                if let Some(host_budget) = budget.host {
+                    let host_store = host_budget.store.unwrap_or(host_ram);
+                    domains.push(domain_fit(host_budget, host_store, host)?);
+                }
+                domains
+            }
+        };
+        let mut verdict = domains
+            .iter()
+            .filter_map(|domain| {
+                Some((
+                    domain.domain,
+                    NonZeroU64::new(domain.remaining_bytes.min(0).unsigned_abs())?,
+                ))
+            })
+            .max_by_key(|&(_, deficit_bytes)| deficit_bytes)
+            .map_or(AssessmentFitVerdict::Fits, |(limiting, deficit_bytes)| {
+                AssessmentFitVerdict::DoesNotFit {
+                    limiting,
+                    deficit_bytes,
+                }
+            });
+        if let Some(alloc_deficit) = self.single_allocation_shortfall(charge) {
+            let device_store = domains[0].domain;
+            let replace = match verdict {
+                AssessmentFitVerdict::Fits => true,
+                AssessmentFitVerdict::DoesNotFit { deficit_bytes, .. } => {
+                    alloc_deficit > deficit_bytes
+                }
+            };
+            if replace {
+                verdict = AssessmentFitVerdict::DoesNotFit {
+                    limiting: device_store,
+                    deficit_bytes: alloc_deficit,
+                };
+            }
+        }
+        Ok(AssessmentFit { verdict, domains })
+    }
+
+    /// Bytes left in the device allocation store beside `draft`'s mandatory
+    /// part (`mandatory`).
+    pub fn room(
+        &self,
+        draft: &ExecutionPlanDraft,
+        mandatory: &AssessmentMemoryCharge,
+    ) -> Result<u64, PlanError> {
+        let budget = self.credited_for(mandatory);
+        let demands = mandatory
+            .store_demands(draft.device().topology(), draft.device().executor())
+            .map_err(PlanError::ResourcePlanning)?;
+        Ok(match demands {
+            StoreDemands::Unified { device, host } => match budget.unified_host_ram {
+                Some(ram) => budget
+                    .device
+                    .available
+                    .saturating_sub(device)
+                    .min(ram.available.saturating_sub(device.saturating_add(host))),
+                None => budget.device.available.saturating_sub(device.saturating_add(host)),
+            },
+            StoreDemands::Split { device, .. } => budget.device.available.saturating_sub(device),
+        })
+    }
+
+    /// Whether live available headroom is strictly below structural capacity
+    /// on any store (`MemoryBudget::stable` always has `available == capacity`).
+    pub fn live_below_capacity(&self) -> bool {
+        self.device.available < self.device.capacity
+            || self.host.is_some_and(|h| h.available < h.capacity)
+            || self.unified_host_ram.is_some_and(|h| h.available < h.capacity)
+    }
+
+    /// Shortfall in bytes when a single device allocation in `charge` exceeds
+    /// `self.max_allocation_bytes`, or `None` when every single allocation fits.
+    pub(crate) fn single_allocation_shortfall(
+        &self,
+        charge: &AssessmentMemoryCharge,
+    ) -> Option<NonZeroU64> {
+        NonZeroU64::new(
+            charge
+                .largest_single_allocation_bytes
+                .saturating_sub(self.max_allocation_bytes),
+        )
+    }
+
+    fn with_single_allocation_cap(
+        &self,
+        mut fit: WholeFit,
+        charge: &AssessmentMemoryCharge,
+    ) -> WholeFit {
+        let Some(alloc_short) = self.single_allocation_shortfall(charge) else {
+            return fit;
+        };
+        if fit.short.is_none_or(|existing| alloc_short > existing) {
+            fit.short = Some(alloc_short);
+            fit.limiting = Some(DomainRole::Allocation);
+            fit.limiting_required = charge.largest_single_allocation_bytes;
+            fit.limiting_available = self.max_allocation_bytes;
+        }
+        fit
+    }
+
+    /// Whether `charge`'s full served-context workload fits every store's
+    /// structural `capacity` and the device's `max_allocation_bytes` ceiling,
+    /// independently of momentary live headroom.
+    pub fn fits_capacity(
+        &self,
+        draft: &ExecutionPlanDraft,
+        charge: &AssessmentMemoryCharge,
+    ) -> Result<bool, PlanError> {
+        if charge.largest_single_allocation_bytes > self.max_allocation_bytes {
+            return Ok(false);
+        }
+        let demands = charge
+            .store_demands(draft.device().topology(), draft.device().executor())
+            .map_err(PlanError::ResourcePlanning)?;
+        Ok(self.fits_demands_capacity(demands))
+    }
+
+    /// Whether a whole-resident plan's structural demand (including serving-only
+    /// `idle_class_demand` under actual store contracts, even at `places == 1`
+    /// when a 1-place elastic prefill arena exceeds the shared startup arena,
+    /// maxed against qualification/loading peaks) fits every store's structural
+    /// `capacity` and the device's `max_allocation_bytes` ceiling.
+    pub fn fits_resident_capacity(
+        &self,
+        draft: &ExecutionPlanDraft,
+        charge: &AssessmentMemoryCharge,
+        _places: u64,
+    ) -> Result<bool, PlanError> {
+        if charge.largest_single_allocation_bytes > self.max_allocation_bytes {
+            return Ok(false);
+        }
+        let demands = charge
+            .resident_store_demands(draft.device().topology(), draft.device().executor(), true)
+            .map_err(PlanError::ResourcePlanning)?;
+        Ok(self.fits_demands_capacity(demands))
+    }
+
+    fn fits_demands_capacity(&self, demands: StoreDemands) -> bool {
+        match demands {
+            StoreDemands::Unified { device, host } => match self.unified_host_ram {
+                Some(ram) => {
+                    device <= self.device.capacity
+                        && device.saturating_add(host) <= ram.capacity
+                }
+                None => device.saturating_add(host) <= self.device.capacity,
+            },
+            StoreDemands::Split { device, host } => {
+                device <= self.device.capacity && self.host.is_none_or(|h| host <= h.capacity)
+            }
+        }
+    }
+
+    /// Fit of `draft` charged `charge` as a whole plan against this budget.
+    pub fn fit_whole(
+        &self,
+        draft: &ExecutionPlanDraft,
+        charge: &AssessmentMemoryCharge,
+    ) -> Result<WholeFit, PlanError> {
+        let demands = charge
+            .store_demands(draft.device().topology(), draft.device().executor())
+            .map_err(PlanError::ResourcePlanning)?;
+        Ok(self.with_single_allocation_cap(self.credited_for(charge).fit_demands(demands), charge))
+    }
+
+    /// Fit of a whole-resident plan against this budget using
+    /// [`AssessmentMemoryCharge::resident_store_demands`] (pricing
+    /// `max(qualification, loading, serving + idle)` per store, including any
+    /// 1-place elastic prefill arena beyond the shared startup arena).
+    pub fn fit_whole_resident(
+        &self,
+        draft: &ExecutionPlanDraft,
+        charge: &AssessmentMemoryCharge,
+        _places: u64,
+    ) -> Result<WholeFit, PlanError> {
+        let demands = charge
+            .resident_store_demands(draft.device().topology(), draft.device().executor(), true)
+            .map_err(PlanError::ResourcePlanning)?;
+        Ok(self.with_single_allocation_cap(self.credited_for(charge).fit_demands(demands), charge))
+    }
+
+    /// Fit of `draft`'s actual startup peak (`AssessmentMemoryCharge::startup_store_demands`,
+    /// excluding elastic KV history allocated on demand after load) against
+    /// this budget's live available headroom.
+    pub fn fit_startup(
+        &self,
+        draft: &ExecutionPlanDraft,
+        charge: &AssessmentMemoryCharge,
+    ) -> Result<WholeFit, PlanError> {
+        let demands = charge
+            .startup_store_demands(draft.device().topology(), draft.device().executor())
+            .map_err(PlanError::ResourcePlanning)?;
+        Ok(self.with_single_allocation_cap(self.credited_for(charge).fit_demands(demands), charge))
+    }
+
+    pub(crate) fn fit_demands(&self, demands: StoreDemands) -> WholeFit {
+        let device_avail = self.device.available;
+        match demands {
+            StoreDemands::Unified { device, host } => {
+                let total = device.saturating_add(host);
+                match self.unified_host_ram {
+                    Some(ram) => {
+                        let wired_short = device.saturating_sub(device_avail);
+                        let ram_short = total.saturating_sub(ram.available);
+                        if wired_short >= ram_short {
+                            let short = NonZeroU64::new(wired_short);
+                            WholeFit {
+                                available: device_avail,
+                                needed: device,
+                                short,
+                                limiting: short.map(|_| DomainRole::Allocation),
+                                limiting_required: device,
+                                limiting_available: device_avail,
+                            }
+                        } else {
+                            let short = NonZeroU64::new(ram_short);
+                            WholeFit {
+                                available: ram.available,
+                                needed: total,
+                                short,
+                                limiting: short.map(|_| DomainRole::Allocation),
+                                limiting_required: total,
+                                limiting_available: ram.available,
+                            }
+                        }
+                    }
+                    None => {
+                        let short = NonZeroU64::new(total.saturating_sub(device_avail));
+                        WholeFit {
+                            available: device_avail,
+                            needed: total,
+                            short,
+                            limiting: short.map(|_| DomainRole::Allocation),
+                            limiting_required: total,
+                            limiting_available: device_avail,
+                        }
+                    }
+                }
+            }
+            StoreDemands::Split { device, host } => {
+                let device_short = device.saturating_sub(device_avail);
+                let (host_avail, host_short) = match self.host {
+                    Some(h) => (h.available, host.saturating_sub(h.available)),
+                    None => (u64::MAX, 0),
+                };
+                if device_short >= host_short {
+                    let short = NonZeroU64::new(device_short);
+                    WholeFit {
+                        available: device_avail,
+                        needed: device,
+                        short,
+                        limiting: short.map(|_| DomainRole::Allocation),
+                        limiting_required: device,
+                        limiting_available: device_avail,
+                    }
+                } else {
+                    let short = NonZeroU64::new(host_short);
+                    WholeFit {
+                        available: device_avail,
+                        needed: device,
+                        short,
+                        limiting: short.map(|_| DomainRole::Staging),
+                        limiting_required: host,
+                        limiting_available: host_avail,
+                    }
+                }
+            }
+        }
+    }
+
+    /// `(available, required)` in host RAM beside `charge`'s host store demand
+    /// plus `growth` bytes, or `None` on unified stores.
+    fn host_available_and_required(
+        &self,
+        draft: &ExecutionPlanDraft,
+        charge: &AssessmentMemoryCharge,
+        growth: u64,
+    ) -> Result<Option<(u64, u64)>, PlanError> {
+        let Some(host) = self.host else {
+            return Ok(None);
+        };
+        let host_demand = charge
+            .store_demands(draft.device().topology(), draft.device().executor())
+            .map_err(PlanError::ResourcePlanning)?
+            .host_store_bytes()
+            .expect("invariant violated: a linked host tier requires split device and host stores");
+        let required = host_demand
+            .checked_add(growth)
+            .ok_or(PlanError::Arithmetic("a load's host charge overflows"))?;
+        Ok(Some((host.available, required)))
+    }
+
+    /// Host RAM left beside `charge`'s host store demand plus `growth` bytes
+    /// (for sizing a linked host tier): negative where it does not fit.
+    pub fn host_left(
+        &self,
+        draft: &ExecutionPlanDraft,
+        charge: &AssessmentMemoryCharge,
+        growth: u64,
+    ) -> Result<i64, PlanError> {
+        let Some((available, required)) = self.host_available_and_required(draft, charge, growth)? else {
+            return Ok(i64::MAX);
+        };
+        i64::try_from(available)
+            .and_then(|room| i64::try_from(required).map(|demand| room - demand))
+            .map_err(|_| PlanError::Arithmetic("a host tier's room exceeds i64"))
+    }
+
+    /// Host-RAM shortfall beside `charge`'s host store demand plus `growth`
+    /// bytes: `Some((required, available, deficit_bytes))` when `required`
+    /// exceeds `host.available`, or `None` when it fits (or on unified stores).
+    pub fn host_shortfall(
+        &self,
+        draft: &ExecutionPlanDraft,
+        charge: &AssessmentMemoryCharge,
+        growth: u64,
+    ) -> Result<Option<(u64, u64, NonZeroU64)>, PlanError> {
+        let Some((available, required)) = self.host_available_and_required(draft, charge, growth)? else {
+            return Ok(None);
+        };
+        Ok(NonZeroU64::new(required.saturating_sub(available))
+            .map(|deficit| (required, available, deficit)))
+    }
+}
+
+/// Multi-device memory budget across `P >= 1` device allocation stores plus
+/// optional shared host RAM / unified host RAM budgets.
+///
+/// For `P == 1`, [`MeshBudget::single`] carries the exact same `StoreBudget`s
+/// as [`MemoryBudget`] with zero semantic divergence.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MeshBudget {
+    /// Per-rank device allocation store budgets (`len >= 1`).
+    pub devices: Vec<StoreBudget>,
+    /// Shared host RAM staging store on split (discrete GPU) topologies;
+    /// `None` on unified memory.
+    pub host: Option<StoreBudget>,
+    /// Physical host RAM budget on unified Metal where `devices[0]` is bounded
+    /// by the wired GPU working-set ceiling.
+    pub unified_host_ram: Option<StoreBudget>,
+    /// Live immediate-supply wired headroom on unified Metal (`P == 1` only).
+    wired_immediate_available: Option<u64>,
+    /// Own untracked host footprint credit (`P == 1` only).
+    own_host_credit: u64,
+    /// Whether `prepare_programs` has completed (`P == 1` only).
+    programs_prepared: bool,
+    /// Per-rank maximum single device allocation bytes (`len == devices.len()`).
+    pub max_allocation_bytes: Vec<u64>,
+}
+
+impl MeshBudget {
+    /// Construct the `P == 1` degenerate mesh budget from a single-device
+    /// [`MemoryBudget`].
+    pub fn single(budget: MemoryBudget) -> Self {
+        Self {
+            devices: vec![budget.device],
+            host: budget.host,
+            unified_host_ram: budget.unified_host_ram,
+            wired_immediate_available: budget.wired_immediate_available,
+            own_host_credit: budget.own_host_credit,
+            programs_prepared: budget.programs_prepared,
+            max_allocation_bytes: vec![budget.max_allocation_bytes],
+        }
+    }
+
+    /// Construct a `P >= 1` mesh budget from per-rank [`MemoryBudget`]s.
+    ///
+    /// Discrete ranks share one physical host RAM store; its effective
+    /// available headroom is the minimum across discrete ranks.
+    pub fn from_budgets(budgets: Vec<MemoryBudget>) -> Result<Self, PlanError> {
+        if budgets.is_empty() {
+            return Err(PlanError::ResourcePlanning(
+                "mesh budget requires at least one device".into(),
+            ));
+        }
+        let devices = budgets.iter().map(|b| b.device).collect();
+        let max_allocation_bytes = budgets.iter().map(|b| b.max_allocation_bytes).collect();
+        let host = budgets.iter().filter_map(|b| b.host).reduce(|a, b| StoreBudget {
+            store: a.store.or(b.store),
+            role: a.role,
+            capacity: a.capacity.min(b.capacity),
+            available: a.available.min(b.available),
+        });
+        let unified_host_ram = if budgets.len() == 1 {
+            budgets[0].unified_host_ram
+        } else {
+            None
+        };
+        let wired_immediate_available = if budgets.len() == 1 {
+            budgets[0].wired_immediate_available
+        } else {
+            None
+        };
+        let (own_host_credit, programs_prepared) = if budgets.len() == 1 {
+            (budgets[0].own_host_credit, budgets[0].programs_prepared)
+        } else {
+            (0, false)
+        };
+        Ok(Self {
+            devices,
+            host,
+            unified_host_ram,
+            wired_immediate_available,
+            own_host_credit,
+            programs_prepared,
+            max_allocation_bytes,
+        })
+    }
+
+    /// Synthetic mesh budget with fixed per-rank device capacities (and
+    /// optional shared host RAM), for unit tests.
+    pub fn fixed(devices: Vec<u64>, host: Option<u64>) -> Result<Self, PlanError> {
+        if devices.is_empty() {
+            return Err(PlanError::ResourcePlanning(
+                "mesh budget requires at least one device".into(),
+            ));
+        }
+        let max_allocation_bytes = devices.clone();
+        Ok(Self {
+            devices: devices
+                .into_iter()
+                .map(|bytes| StoreBudget {
+                    store: None,
+                    role: DomainRole::Allocation,
+                    capacity: bytes,
+                    available: bytes,
+                })
+                .collect(),
+            host: host.map(|bytes| StoreBudget {
+                store: None,
+                role: DomainRole::Staging,
+                capacity: bytes,
+                available: bytes,
+            }),
+            unified_host_ram: None,
+            wired_immediate_available: None,
+            own_host_credit: 0,
+            programs_prepared: false,
+            max_allocation_bytes,
+        })
+    }
+
+    /// Number of devices (`P >= 1`).
+    pub fn rank_count(&self) -> usize {
+        self.devices.len()
+    }
+
+    /// True iff `P == 1`.
+    pub fn is_single(&self) -> bool {
+        self.devices.len() == 1
+    }
+
+    /// Rank 0's [`MemoryBudget`].
+    pub fn primary(&self) -> MemoryBudget {
+        self.rank_budget(0)
+            .expect("invariant violated: MeshBudget is non-empty")
+    }
+
+    /// Per-rank [`MemoryBudget`] for `rank`, sharing the mesh's host budget.
+    pub fn rank_budget(&self, rank: usize) -> Option<MemoryBudget> {
+        let device = *self.devices.get(rank)?;
+        let max_allocation_bytes = self
+            .max_allocation_bytes
+            .get(rank)
+            .copied()
+            .unwrap_or(device.capacity);
+        Some(MemoryBudget {
+            device,
+            host: self.host,
+            unified_host_ram: (self.devices.len() == 1)
+                .then_some(self.unified_host_ram)
+                .flatten(),
+            wired_immediate_available: (self.devices.len() == 1)
+                .then_some(self.wired_immediate_available)
+                .flatten(),
+            own_host_credit: if self.devices.len() == 1 { self.own_host_credit } else { 0 },
+            programs_prepared: self.devices.len() == 1 && self.programs_prepared,
+            max_allocation_bytes,
+        })
+    }
+
+    /// Combined structural device capacity across all ranks.
+    pub fn total_device_capacity(&self) -> u64 {
+        self.devices
+            .iter()
+            .fold(0u64, |acc, d| acc.saturating_add(d.capacity))
+    }
+
+    /// Combined available device headroom across all ranks.
+    pub fn total_device_available(&self) -> u64 {
+        self.devices
+            .iter()
+            .fold(0u64, |acc, d| acc.saturating_add(d.available))
+    }
+
+    /// Check whether per-rank device demands and shared host demand fit every
+    /// rank's available budget simultaneously.
+    pub fn fits_per_rank(
+        &self,
+        per_rank_device_bytes: &[u64],
+        shared_host_bytes: u64,
+    ) -> Result<bool, PlanError> {
+        if per_rank_device_bytes.len() != self.devices.len() {
+            return Err(PlanError::ResourcePlanning(format!(
+                "mesh budget rank count mismatch: expected {}, got {}",
+                self.devices.len(),
+                per_rank_device_bytes.len()
+            )));
+        }
+        for (budget, &needed) in self.devices.iter().zip(per_rank_device_bytes) {
+            if needed > budget.available {
+                return Ok(false);
+            }
+        }
+        if let Some(host) = self.host {
+            if shared_host_bytes > host.available {
+                return Ok(false);
+            }
+        } else if let Some(ram) = self.unified_host_ram {
+            if per_rank_device_bytes[0].saturating_add(shared_host_bytes) > ram.available {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+}

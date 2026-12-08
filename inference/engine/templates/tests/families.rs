@@ -1,0 +1,964 @@
+//! Each in-scope family's own chat template (the catalog GGUF's
+//! `tokenizer.chat_template`) renders a tool request, and its parser recovers
+//! reasoning and tool calls from output written in the model's format.
+use magnitude_templates::{
+    Event, Relaxation, RelaxationReason, RelaxationSubject, Request, SpecialTokens, Template,
+    TerminalCause,
+};
+use serde_json::{json, Value};
+
+const ERGO: &str = include_str!("assets/Ergo.jinja");
+const GEMMA4: &str = include_str!("assets/gemma-4-12B-it.jinja");
+const INKLING2: &str = include_str!("assets/Inkling-2-Mini.jinja");
+const LFM25: &str = include_str!("assets/LFM2.5-2.6B.jinja");
+const LFM25_MOE: &str = include_str!("assets/LFM2.5-8B-A1B.jinja");
+const LFM25_SMALL_THINKING: &str = include_str!("assets/LFM2.5-1.2B-Thinking.jinja");
+const LFM25_SMALL_INSTRUCT: &str = include_str!("assets/LFM2.5-1.2B-Instruct.jinja");
+const LFM25_TBRILLIANCE: &str = include_str!("assets/LFM2.5-8B-A1B-Q3.8-TBrilliance.jinja");
+const LFM3: &str = include_str!("assets/LFM3-1.7B.jinja");
+const LAGUNA: &str = include_str!("assets/Laguna-S-2.1.jinja");
+const MINICPM5: &str = include_str!("assets/MiniCPM5-2B.jinja");
+const MUSE: &str = include_str!("assets/Muse-Glimmer-30B.jinja");
+const NEMOTRON: &str = include_str!("assets/NVIDIA-Nemotron-3.5-Lightning-30B-A3B.jinja");
+
+fn special(bos: &str, eos: &str) -> SpecialTokens {
+    [
+        ("bos_token".to_string(), bos.to_string()),
+        ("eos_token".to_string(), eos.to_string()),
+    ]
+    .into()
+}
+
+fn request(enable_thinking: bool) -> Request {
+    let mut request = Request::new(
+        vec![json!({"role":"user","content":"Weather in Paris, and a note?"})],
+        946684800,
+    );
+    if enable_thinking {
+        request
+            .template_arguments
+            .insert("enable_thinking".into(), json!(true));
+    }
+    request.tools = vec![json!({"type":"function","function":{
+        "name":"get_weather","description":"Get the weather and file a note",
+        "parameters":{"type":"object","properties":{
+            "city":{"type":"string"},
+            "note":{"type":"string"}
+        },"required":["city","note"]}
+    }})];
+    request
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Transcript {
+    content: String,
+    reasoning: String,
+    calls: Vec<(String, String)>,
+}
+
+fn parse(
+    prepared: &magnitude_templates::PreparedRequest,
+    output: &str,
+) -> Result<Transcript, magnitude_templates::Error> {
+    let mut stream = prepared.stream(1 << 16)?;
+    let mut events = Vec::new();
+    // Byte-at-a-time feeding exercises every incremental split.
+    for byte in output.as_bytes().chunks(1) {
+        events.extend(stream.feed(byte)?);
+    }
+    events.extend(stream.finish(TerminalCause::Natural)?);
+    let mut transcript = Transcript::default();
+    for event in events {
+        match event {
+            Event::Content { text } => transcript.content.push_str(&text),
+            Event::Reasoning { text } => transcript.reasoning.push_str(&text),
+            Event::ToolStart { name, .. } => transcript.calls.push((name, String::new())),
+            Event::ToolArguments { index, text } => {
+                transcript.calls[index as usize].1.push_str(&text)
+            }
+            Event::ToolComplete { .. } | Event::Finish { .. } => {}
+        }
+    }
+    Ok(transcript)
+}
+
+struct Family {
+    name: &'static str,
+    source: &'static str,
+    special: SpecialTokens,
+    /// Reasoning is off by default and on with `enable_thinking`.
+    enable_thinking: bool,
+    /// Text the rendered generation prompt ends with.
+    generation_prompt: &'static str,
+    /// A completion in the model's own format: reasoning, then one call of
+    /// `get_weather` with a multi-line `note`.
+    output: &'static str,
+    reasoning: &'static str,
+}
+
+fn families() -> Vec<Family> {
+    vec![
+        Family {
+            name: "ergo",
+            source: ERGO,
+            special: special("<bos>", "<ctrl100>"),
+            enable_thinking: true,
+            generation_prompt: "\nAssistant<ctrl0><ctrl1>",
+            output: "The user wants weather.<ctrl2><ctrl3>{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Paris\",\"note\":\"first line\\nsecond <line> & more\"}}<ctrl4><ctrl100>",
+            reasoning: "The user wants weather.",
+        },
+        Family {
+            name: "gemma4",
+            source: GEMMA4,
+            special: special("<bos>", "<eos>"),
+            enable_thinking: true,
+            generation_prompt: "<|turn>model\n",
+            output: "<|channel>thought\nThe user wants weather.<channel|><|tool_call>call:get_weather{city:<|\"|>Paris<|\"|>,note:<|\"|>first line\nsecond <line> & more<|\"|>}<tool_call|>",
+            reasoning: "The user wants weather.",
+        },
+        Family {
+            name: "inkling2",
+            source: INKLING2,
+            special: special("", "<|content_model_end_sampling|>"),
+            enable_thinking: false,
+            generation_prompt: "",
+            output: "<|message_model|><|content_thinking|>The user wants weather.<|end_message|><|message_model|>get_weather<|content_invoke_tool_json|>{\"name\":\"get_weather\",\"args\":{\"city\":\"Paris\",\"note\":\"first line\\nsecond <line> & more\"}}<|end_message|><|content_model_end_sampling|>",
+            reasoning: "The user wants weather.",
+        },
+        Family {
+            name: "lfm2.5",
+            source: LFM25,
+            special: special("<|startoftext|>", "<|im_end|>"),
+            enable_thinking: false,
+            generation_prompt: "<|im_start|>assistant\n<think>",
+            output: "The user wants weather.</think><|tool_call_start|>[get_weather(city='Paris', note='first line\\nsecond <line> & more')]<|tool_call_end|>",
+            reasoning: "The user wants weather.",
+        },
+        Family {
+            name: "lfm2.5-moe",
+            source: LFM25_MOE,
+            special: special("<|startoftext|>", "<|im_end|>"),
+            enable_thinking: false,
+            generation_prompt: "<|im_start|>assistant\n",
+            output: "<think>The user wants weather.</think><|tool_call_start|>[get_weather(city='Paris', note='first line\\nsecond <line> & more')]<|tool_call_end|>",
+            reasoning: "The user wants weather.",
+        },
+        Family {
+            name: "lfm2.5-1.2b-thinking",
+            source: LFM25_SMALL_THINKING,
+            special: special("<|startoftext|>", "<|im_end|>"),
+            enable_thinking: false,
+            generation_prompt: "<|im_start|>assistant\n",
+            output: "<think>The user wants weather.</think><|tool_call_start|>[get_weather(city='Paris', note='first line\\nsecond <line> & more')]<|tool_call_end|>",
+            reasoning: "The user wants weather.",
+        },
+        Family {
+            name: "lfm2.5-1.2b-instruct",
+            source: LFM25_SMALL_INSTRUCT,
+            special: special("<|startoftext|>", "<|im_end|>"),
+            enable_thinking: false,
+            generation_prompt: "<|im_start|>assistant\n",
+            output: "<think>The user wants weather.</think><|tool_call_start|>[get_weather(city='Paris', note='first line\\nsecond <line> & more')]<|tool_call_end|>",
+            reasoning: "The user wants weather.",
+        },
+        Family {
+            name: "lfm2.5-moe-tbrilliance",
+            source: LFM25_TBRILLIANCE,
+            special: special("<|startoftext|>", "<|im_end|>"),
+            enable_thinking: false,
+            generation_prompt: "<|im_start|>assistant\n<think>\n",
+            output: "The user wants weather.</think><|tool_call_start|>[get_weather(city='Paris', note='first line\\nsecond <line> & more')]<|tool_call_end|>",
+            reasoning: "The user wants weather.",
+        },
+        Family {
+            name: "laguna",
+            source: LAGUNA,
+            special: special("〈|EOS|〉", "〈|EOS|〉"),
+            enable_thinking: false,
+            generation_prompt: "<assistant><think>",
+            output: "The user wants weather.</think><tool_call>get_weather<arg_key>city</arg_key><arg_value>Paris</arg_value><arg_key>note</arg_key><arg_value>first line\nsecond <line> & more</arg_value></tool_call>",
+            reasoning: "The user wants weather.",
+        },
+        Family {
+            name: "minicpm5",
+            source: MINICPM5,
+            special: special("<s>", "</s>"),
+            enable_thinking: false,
+            generation_prompt: "<|im_start|>assistant\n<think>\n",
+            output: "The user wants weather.\n</think>\n\n<function name=\"get_weather\"><param name=\"city\">Paris</param><param name=\"note\"><![CDATA[first line\nsecond <line> & more]]></param></function>",
+            reasoning: "The user wants weather.",
+        },
+        Family {
+            name: "muse-glimmer",
+            source: MUSE,
+            special: special("<|begin_of_text|>", "<|end_of_text|>"),
+            enable_thinking: false,
+            generation_prompt: "<|start|>assistant",
+            output: " to=self<|message|>The user wants weather.<|eom|><|start|>assistant to=get_weather<|message|><atem:function_calls>\n<atem:invoke name=\"get_weather\">\n<atem:parameter name=\"city\">Paris</atem:parameter>\n<atem:parameter name=\"note\">first line\nsecond <line> & more</atem:parameter>\n</atem:invoke>\n</atem:function_calls>",
+            reasoning: "The user wants weather.",
+        },
+        Family {
+            name: "nemotron-h",
+            source: NEMOTRON,
+            special: special("<s>", "<|im_end|>"),
+            enable_thinking: false,
+            generation_prompt: "<|im_start|>assistant\n<think>\n",
+            output: "The user wants weather.\n</think>\n<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n<parameter=note>\nfirst line\nsecond <line> & more\n</parameter>\n</function>\n</tool_call>\n",
+            reasoning: "The user wants weather.",
+        },
+    ]
+}
+
+/// Gemma 4 argument dictionaries follow the function's schema: keys in the
+/// template's case-insensitive `dictsort` order, nested objects, arrays,
+/// enums, integers and nullable values.
+const GEMMA4_SCHEMA_TOOL: &str = r#"{"type":"function","function":{
+    "name":"forecast","description":"Forecast",
+    "parameters":{"type":"object","properties":{
+        "units":{"type":"string","enum":["metric","imperial"]},
+        "city":{"type":"string"},
+        "Days":{"type":"integer"},
+        "tags":{"type":"array","items":{"type":"string"}},
+        "options":{"type":"object","properties":{
+            "verbose":{"type":"boolean"},
+            "limit":{"anyOf":[{"type":"integer"},{"type":"null"}]}
+        },"required":["verbose"]}
+    },"required":["city","units"]}
+}}"#;
+
+#[test]
+fn gemma4_arguments_follow_the_function_schema() {
+    let template = Template::new(GEMMA4, &special("<bos>", "<eos>")).unwrap();
+    let mut request = request(false);
+    request.tools = vec![serde_json::from_str(GEMMA4_SCHEMA_TOOL).unwrap()];
+    let prepared = template.prepare(&request).unwrap();
+    assert!(!prepared.description().grammar.is_empty());
+    for (arguments, expected) in [
+        (
+            "{city:<|\"|>Paris<|\"|>,Days:3,options:{limit:null,verbose:true},tags:[<|\"|>a<|\"|>,<|\"|>b\nc<|\"|>],units:<|\"|>metric<|\"|>}",
+            json!({"city":"Paris","Days":3,"options":{"limit":null,"verbose":true},"tags":["a","b\nc"],"units":"metric"}),
+        ),
+        (
+            "{city:<|\"|>Oslo<|\"|>,options:{limit:12,verbose:false},units:<|\"|>imperial<|\"|>}",
+            json!({"city":"Oslo","options":{"limit":12,"verbose":false},"units":"imperial"}),
+        ),
+        (
+            "{city:<|\"|>Oslo<|\"|>,units:<|\"|>metric<|\"|>}",
+            json!({"city":"Oslo","units":"metric"}),
+        ),
+    ] {
+        let output = format!("<|tool_call>call:forecast{arguments}<tool_call|>");
+        let transcript = parse(&prepared, &output).unwrap();
+        assert_eq!(transcript.calls.len(), 1, "{output}");
+        assert_eq!(transcript.calls[0].0, "forecast");
+        assert_eq!(
+            serde_json::from_str::<Value>(&transcript.calls[0].1).unwrap(),
+            expected,
+            "{output}"
+        );
+    }
+    // Keys out of order, a missing required key, an undeclared key and values
+    // outside their schema do not parse.
+    for arguments in [
+        "{units:<|\"|>metric<|\"|>,city:<|\"|>Oslo<|\"|>}",
+        "{city:<|\"|>Oslo<|\"|>}",
+        "{city:<|\"|>Oslo<|\"|>,units:<|\"|>metric<|\"|>,zone:1}",
+        "{city:<|\"|>Oslo<|\"|>,units:<|\"|>kelvin<|\"|>}",
+        "{city:<|\"|>Oslo<|\"|>,Days:2.5,units:<|\"|>metric<|\"|>}",
+        "{city:3,units:<|\"|>metric<|\"|>}",
+    ] {
+        let output = format!("<|tool_call>call:forecast{arguments}<tool_call|>");
+        let parsed = parse(&prepared, &output);
+        assert!(
+            parsed
+                .as_ref()
+                .map_or(true, |transcript| transcript.calls.is_empty()),
+            "{output} parsed as {parsed:?}"
+        );
+    }
+    assert!(prepared.description().relaxations.is_empty());
+    // Constraints the dictionary syntax cannot carry are loosened and recorded.
+    for (parameters, path, keyword, reason) in [
+        (
+            json!({"type":"object","properties":{"city":{"type":"string","pattern":"^[A-Z]"}}}),
+            "#/properties/city",
+            "pattern",
+            RelaxationReason::Unenforced,
+        ),
+        (
+            json!({"type":"object","properties":{"days":{"type":"integer","minimum":1}}}),
+            "#/properties/days",
+            "minimum",
+            RelaxationReason::Unenforced,
+        ),
+        (
+            json!({"type":"object","properties":{"a":{"type":"string"}},"additionalProperties":true}),
+            "#",
+            "additionalProperties",
+            RelaxationReason::Unenforced,
+        ),
+        (
+            json!({"type":"object","properties":{"a":{"enum":["x", "x<|\"|>y"]}}}),
+            "#/properties/a",
+            "enum",
+            RelaxationReason::Unrepresentable,
+        ),
+    ] {
+        request.tools =
+            vec![json!({"type":"function","function":{"name":"f","parameters":parameters}})];
+        let prepared = template.prepare(&request).unwrap();
+        assert!(!prepared.description().grammar.is_empty());
+        assert_eq!(
+            prepared.description().relaxations,
+            vec![Relaxation {
+                subject: RelaxationSubject::Tool { name: "f".into() },
+                path: path.into(),
+                keyword: keyword.into(),
+                reason,
+            }],
+            "{parameters}"
+        );
+    }
+}
+
+#[test]
+fn family_templates_render_tools_and_parse_reasoning_and_calls() {
+    let mut failures = Vec::new();
+    for family in families() {
+        let template = Template::new(family.source, &family.special).unwrap();
+        let prepared = match template.prepare(&request(family.enable_thinking)) {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                failures.push(format!("{}: {error}", family.name));
+                continue;
+            }
+        };
+        let description = prepared.description();
+        if !description.prompt.ends_with(family.generation_prompt)
+            || !description.prompt.contains("get_weather")
+        {
+            failures.push(format!(
+                "{}: prompt {:?} (format {})",
+                family.name, description.prompt, description.format
+            ));
+            continue;
+        }
+        let transcript = match parse(&prepared, family.output) {
+            Ok(transcript) => transcript,
+            Err(error) => {
+                failures.push(format!(
+                    "{} (format {}): {error}",
+                    family.name, description.format
+                ));
+                continue;
+            }
+        };
+        let arguments = transcript
+            .calls
+            .first()
+            .and_then(|(_, arguments)| serde_json::from_str::<Value>(arguments).ok());
+        if transcript.reasoning.trim() != family.reasoning
+            || transcript.calls.len() != 1
+            || transcript.calls[0].0 != "get_weather"
+            || arguments
+                != Some(json!({"city": "Paris", "note": "first line\nsecond <line> & more"}))
+            || !transcript.content.trim().is_empty()
+        {
+            failures.push(format!(
+                "{} (format {}): {transcript:?}",
+                family.name, description.format
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// LFM2.5 1.2B leaves opening the reasoning block to the model; the block it
+/// writes is reasoning, and a reply without one is content.
+#[test]
+fn lfm2_5_small_parses_reasoning_the_model_opens() {
+    let template = Template::new(
+        LFM25_SMALL_THINKING,
+        &special("<|startoftext|>", "<|im_end|>"),
+    )
+    .unwrap();
+    let prepared = template
+        .prepare(&Request::new(
+            vec![json!({"role":"user","content":"Hi"})],
+            946684800,
+        ))
+        .unwrap();
+    assert!(prepared
+        .description()
+        .prompt
+        .ends_with("<|im_start|>assistant\n"));
+    let thought = parse(&prepared, "<think>x</think>y").unwrap();
+    assert_eq!(
+        (thought.reasoning.as_str(), thought.content.as_str()),
+        ("x", "y")
+    );
+    let plain = parse(&prepared, "y").unwrap();
+    assert_eq!(
+        (plain.reasoning.as_str(), plain.content.as_str()),
+        ("", "y")
+    );
+}
+
+/// Muse Glimmer's template has no reasoning switch: disabled reasoning writes
+/// strength none and opens the answer to the user, and the reply is content.
+#[test]
+fn muse_glimmer_disabled_reasoning_opens_the_answer() {
+    let template = Template::new(MUSE, &special("<|begin_of_text|>", "<|end_of_text|>")).unwrap();
+    let conversation = || {
+        Request::new(
+            vec![
+                json!({"role":"system","content":"Be brief."}),
+                json!({"role":"user","content":"Say hello."}),
+            ],
+            946684800,
+        )
+    };
+    let default = template.prepare(&conversation()).unwrap();
+    assert!(default.description().prompt.contains("Reasoning strength: high."));
+    assert!(default.description().prompt.ends_with("<|eot|><|start|>assistant"));
+
+    let mut request = conversation();
+    request
+        .template_arguments
+        .insert("enable_thinking".into(), json!(false));
+    let disabled = template.prepare(&request).unwrap();
+    let description = disabled.description();
+    assert!(description.prompt.contains("Be brief.\n\nReasoning strength: none.\n\n"));
+    assert!(description
+        .prompt
+        .ends_with("<|eot|><|start|>assistant to=user<|message|>"));
+    assert_eq!(
+        description.generation_prefix,
+        "<|start|>assistant to=user<|message|>"
+    );
+    assert_eq!(
+        parse(&disabled, "Hello.").unwrap(),
+        Transcript {
+            content: "Hello.".into(),
+            ..Default::default()
+        }
+    );
+
+    // A strength the request names is kept.
+    request
+        .template_arguments
+        .insert("reasoning_effort".into(), json!("low"));
+    let named = template.prepare(&request).unwrap();
+    assert!(named.description().prompt.contains("Reasoning strength: low."));
+    assert!(named
+        .description()
+        .prompt
+        .ends_with("<|start|>assistant to=user<|message|>"));
+
+    // With callable tools the recipient stays the model's choice.
+    let mut tools = self::request(false);
+    tools
+        .template_arguments
+        .insert("enable_thinking".into(), json!(false));
+    let prepared = template.prepare(&tools).unwrap();
+    assert!(prepared.description().prompt.contains("Reasoning strength: none."));
+    assert!(prepared.description().prompt.ends_with("<|start|>assistant"));
+}
+
+/// A generic autoparser template whose generation prompt unconditionally opens
+/// a tag-based reasoning block (without reading `enable_thinking`) closes the
+/// empty block when `enable_thinking` is explicitly false, and parses replies
+/// with zero reasoning for plain content, tool calls, and JSON schema output.
+#[test]
+fn autoparser_closes_unconditionally_opened_reasoning_when_disabled() {
+    const OPEN_THINK_TEMPLATE: &str = r#"{%- for m in messages -%}
+{%- if m.role == 'user' -%}<|user|>{{ m.content }}
+{%- elif m.role == 'assistant' -%}<|assistant|>{%- if m.reasoning_content is defined -%}<think>{{ m.reasoning_content }}</think>{%- else -%}<think></think>{%- endif -%}{{ m.content or '' }}
+{%- if m.tool_calls -%}{%- for tc in m.tool_calls -%}<tool_call>{{ tc.function.name }}<arg_key>city</arg_key><arg_value>{{ tc.function.arguments.city }}</arg_value></tool_call>{%- endfor -%}{%- endif -%}
+{%- endif -%}
+{%- endfor -%}
+{%- if add_generation_prompt -%}<|assistant|><think>{%- endif -%}"#;
+
+    let template = Template::new(OPEN_THINK_TEMPLATE, &Default::default()).unwrap();
+    let base = || {
+        Request::new(
+            vec![json!({"role":"user","content":"Say hello."})],
+            946684800,
+        )
+    };
+
+    // Default (thinking enabled): prompt opens <think>.
+    let enabled = template.prepare(&base()).unwrap();
+    assert!(enabled.description().prompt.ends_with("<|assistant|><think>"));
+    assert_eq!(enabled.description().generation_prefix, "<|assistant|><think>");
+    assert_eq!(
+        parse(&enabled, "Plan.</think>Hello.").unwrap(),
+        Transcript {
+            reasoning: "Plan.".into(),
+            content: "Hello.".into(),
+            ..Default::default()
+        }
+    );
+
+    // Explicitly disabled: autoparser closes <think></think> and disables reasoning extraction.
+    let mut disabled_req = base();
+    disabled_req
+        .template_arguments
+        .insert("enable_thinking".into(), json!(false));
+    let disabled = template.prepare(&disabled_req).unwrap();
+    let desc = disabled.description();
+    assert!(desc.prompt.ends_with("<|assistant|><think></think>"));
+    assert_eq!(desc.generation_prefix, "<|assistant|><think></think>");
+    assert_eq!(
+        parse(&disabled, "  Hello.").unwrap(),
+        Transcript {
+            content: "  Hello.".into(),
+            ..Default::default()
+        }
+    );
+
+    // JSON schema with thinking disabled: grammar starts at the closed prefix.
+    let mut schema_req = disabled_req.clone();
+    schema_req.json_schema = Some(json!({
+        "type": "object",
+        "properties": {"answer": {"type": "integer"}},
+        "required": ["answer"]
+    }));
+    let schema_prepared = template.prepare(&schema_req).unwrap();
+    assert_eq!(
+        schema_prepared.description().grammar_initial_prefix,
+        "<|assistant|><think></think>"
+    );
+    assert_eq!(
+        parse(&schema_prepared, "{\"answer\": 42}").unwrap(),
+        Transcript {
+            content: "{\"answer\": 42}".into(),
+            ..Default::default()
+        }
+    );
+}
+
+/// LFM3 1.7B uses XML `<tool_call><function=...><parameter=...>` tool calls
+/// (the Qwen3-Coder specialized handler) and closes `<think></think>` when
+/// `enable_thinking` is false. Verify that disabled thinking matches the closed
+/// prefix literally with reasoning extraction disabled across plain text, tool
+/// calls, and JSON schema, that an unconditionally opened Qwen3-Coder template
+/// closes its open `<think>`, and that an LFM2 template closing `<think></think>`
+/// also disables reasoning extraction cleanly.
+#[test]
+fn lfm3_and_lfm2_closed_prefix_disable_reasoning_extraction() {
+    let lfm3 = Template::new(LFM3, &special("<|startoftext|>", "<|im_end|>")).unwrap();
+    let base = || {
+        Request::new(
+            vec![json!({"role":"user","content":"What is 2 + 2?"})],
+            946684800,
+        )
+    };
+
+    // Default (thinking enabled): opens `<think>` and parses reasoning + content.
+    let enabled = lfm3.prepare(&base()).unwrap();
+    assert!(enabled
+        .description()
+        .prompt
+        .ends_with("<|im_start|>assistant\n<think>"));
+    assert_eq!(
+        enabled.description().generation_prefix,
+        "<|im_start|>assistant\n<think>"
+    );
+    assert_eq!(
+        parse(&enabled, "2 + 2 = 4.</think>4").unwrap(),
+        Transcript {
+            reasoning: "2 + 2 = 4.".into(),
+            content: "4".into(),
+            ..Default::default()
+        }
+    );
+
+    // Disabled thinking (`reasoning_effort: none` -> `enable_thinking: false`):
+    // renders `<think></think>`, disables reasoning extraction, and preserves leading whitespace.
+    let mut disabled_req = base();
+    disabled_req
+        .template_arguments
+        .insert("enable_thinking".into(), json!(false));
+    let disabled = lfm3.prepare(&disabled_req).unwrap();
+    let desc = disabled.description();
+    assert!(desc.prompt.ends_with("<|im_start|>assistant\n<think></think>"));
+    assert_eq!(desc.generation_prefix, "<|im_start|>assistant\n<think></think>");
+    assert_eq!(
+        parse(&disabled, "  4").unwrap(),
+        Transcript {
+            content: "  4".into(),
+            ..Default::default()
+        }
+    );
+
+    // JSON schema with thinking disabled: grammar starts at the closed prefix with no `<think>` rule.
+    let mut schema_req = disabled_req.clone();
+    schema_req.json_schema = Some(json!({
+        "type": "object",
+        "properties": {"answer": {"type": "integer"}},
+        "required": ["answer"]
+    }));
+    let schema_prepared = lfm3.prepare(&schema_req).unwrap();
+    assert_eq!(
+        schema_prepared.description().grammar_initial_prefix,
+        "<|im_start|>assistant\n<think></think>"
+    );
+    assert!(
+        !schema_prepared.description().grammar.contains("reasoning-text"),
+        "disabled-thinking JSON schema grammar must not contain reasoning rules"
+    );
+    assert_eq!(
+        parse(&schema_prepared, "{\"answer\": 4}").unwrap(),
+        Transcript {
+            content: "{\"answer\": 4}".into(),
+            ..Default::default()
+        }
+    );
+
+    // Tool calls with thinking disabled: grammar starts at the closed prefix with no `<think>` rule.
+    let mut tool_req = self::request(false);
+    tool_req
+        .template_arguments
+        .insert("enable_thinking".into(), json!(false));
+    let tool_prepared = lfm3.prepare(&tool_req).unwrap();
+    assert_eq!(
+        tool_prepared.description().grammar_initial_prefix,
+        "<|im_start|>assistant\n<think></think>"
+    );
+    assert!(
+        !tool_prepared.description().grammar.contains("reasoning-text"),
+        "disabled-thinking tool grammar must not contain reasoning rules"
+    );
+    assert_eq!(
+        parse(
+            &tool_prepared,
+            "<tool_call>\n<function=get_weather>\n<parameter=city>\nParis\n</parameter>\n<parameter=note>\nclear\n</parameter>\n</function>\n</tool_call>"
+        )
+        .unwrap(),
+        Transcript {
+            calls: vec![(
+                "get_weather".into(),
+                "{\"city\":\"Paris\",\"note\":\"clear\"}".into(),
+            )],
+            ..Default::default()
+        }
+    );
+
+    // An unconditionally opened Qwen3-Coder template closes `<think>` when disabled.
+    const OPEN_QWEN3_CODER: &str = r#"{%- for m in messages -%}
+<|im_start|>{{ m.role }}
+{{ m.content or '' }}
+{%- if m.tool_calls -%}{%- for tc in m.tool_calls -%}<tool_call>
+<function={{ tc.function.name }}>
+<parameter=city>
+{{ tc.function.arguments.city }}
+</parameter>
+</function>
+</tool_call>{%- endfor -%}{%- endif -%}<|im_end|>
+{%- endfor -%}
+{%- if add_generation_prompt -%}<|im_start|>assistant
+<think>{%- endif -%}"#;
+    let open_qwen = Template::new(OPEN_QWEN3_CODER, &Default::default()).unwrap();
+    let open_disabled = open_qwen.prepare(&disabled_req).unwrap();
+    assert!(open_disabled
+        .description()
+        .prompt
+        .ends_with("<|im_start|>assistant\n<think></think>"));
+    assert_eq!(
+        parse(&open_disabled, "Direct answer.").unwrap(),
+        Transcript {
+            content: "Direct answer.".into(),
+            ..Default::default()
+        }
+    );
+
+    // An LFM2 template that closes `<think></think>` on `enable_thinking=false`
+    // disables reasoning extraction and starts JSON schema directly after the closed block.
+    const TOGGLE_LFM2: &str = r#"{%- if tools -%}<|im_start|>system
+<|tool_list_start|>[{{ tools | map('tojson') | join(', ') }}]<|tool_list_end|><|im_end|>
+{%- endif -%}
+{%- for m in messages -%}<|im_start|>{{ m.role }}
+{{ m.content or '' }}<|im_end|>
+{%- endfor -%}
+{%- if add_generation_prompt -%}<|im_start|>assistant
+{% if enable_thinking is defined and enable_thinking is false -%}<think></think>{%- else -%}<think>{%- endif -%}{%- endif -%}"#;
+    let toggle_lfm2 = Template::new(TOGGLE_LFM2, &Default::default()).unwrap();
+    let lfm2_disabled = toggle_lfm2.prepare(&disabled_req).unwrap();
+    assert_eq!(
+        lfm2_disabled.description().generation_prefix,
+        "<|im_start|>assistant\n<think></think>"
+    );
+    assert_eq!(
+        parse(&lfm2_disabled, "Direct answer.").unwrap(),
+        Transcript {
+            content: "Direct answer.".into(),
+            ..Default::default()
+        }
+    );
+    let lfm2_schema = toggle_lfm2.prepare(&schema_req).unwrap();
+    assert_eq!(
+        lfm2_schema.description().grammar_initial_prefix,
+        "<|im_start|>assistant\n<think></think>"
+    );
+    assert!(
+        !lfm2_schema.description().grammar.contains("reasoning-block"),
+        "disabled-thinking LFM2 schema grammar must not contain reasoning-block"
+    );
+    assert_eq!(
+        parse(&lfm2_schema, "{\"answer\": 4}").unwrap(),
+        Transcript {
+            content: "{\"answer\": 4}".into(),
+            ..Default::default()
+        }
+    );
+}
+
+#[test]
+fn inkling2_supports_reasoning_tools_disabled_thinking_and_media_markers() {
+    let template = Template::new(INKLING2, &special("", "<|content_model_end_sampling|>")).unwrap();
+
+    // 1. Default chat: separates reasoning and final text, strips EOS marker.
+    let chat_req = Request::new(
+        vec![json!({"role":"user","content":"What is 2+2?"})],
+        946684800,
+    );
+    let chat_prepared = template.prepare(&chat_req).unwrap();
+    assert_eq!(
+        parse(
+            &chat_prepared,
+            "<|message_model|><|content_thinking|>2+2 is 4.<|end_message|><|message_model|><|content_text|>4<|end_message|><|content_model_end_sampling|>"
+        )
+        .unwrap(),
+        Transcript {
+            reasoning: "2+2 is 4.".into(),
+            content: "4".into(),
+            ..Default::default()
+        }
+    );
+
+    // 2. Disabled thinking sets reasoning_effort=none (0) and prefills <|message_model|><|content_text|>.
+    let mut disabled_req = Request::new(
+        vec![json!({"role":"user","content":"Say hi"})],
+        946684800,
+    );
+    disabled_req
+        .template_arguments
+        .insert("enable_thinking".into(), json!(false));
+    let disabled_prepared = template.prepare(&disabled_req).unwrap();
+    assert!(disabled_prepared
+        .description()
+        .prompt
+        .contains("Thinking effort level: 0<|end_message|>"));
+    assert_eq!(
+        disabled_prepared.description().generation_prefix,
+        "<|message_model|><|content_text|>"
+    );
+    assert!(disabled_prepared
+        .description()
+        .additional_stops
+        .contains(&"<|end_message|>".to_string()));
+    assert_eq!(
+        parse(&disabled_prepared, "Hi!").unwrap(),
+        Transcript {
+            content: "Hi!".into(),
+            ..Default::default()
+        }
+    );
+    assert_eq!(
+        parse(&disabled_prepared, "Hi!<|end_message|><|content_model_end_sampling|>").unwrap(),
+        Transcript {
+            content: "Hi!".into(),
+            ..Default::default()
+        }
+    );
+
+    // 3. Multimodal user message: internal media_marker converts into Inkling 2's image message.
+    let img_req = Request::new(
+        vec![json!({
+            "role": "user",
+            "content": [
+                {"type": "media_marker", "text": "<|content_image|><|unused_200054|><|end_message|>"},
+                {"type": "text", "text": "What color is this?"}
+            ]
+        })],
+        946684800,
+    );
+    let img_prepared = template.prepare(&img_req).unwrap();
+    assert!(img_prepared
+        .description()
+        .prompt
+        .contains("<|message_user|><|content_image|><|unused_200054|><|end_message|><|message_user|><|content_text|>What color is this?<|end_message|>"));
+
+    // 4. Multi-turn tool history with string arguments parses to JSON objects cleanly.
+    let mut history_req = request(false);
+    history_req.messages = vec![
+        json!({"role":"user","content":"Weather in Paris?"}),
+        json!({
+            "role":"assistant",
+            "content":"",
+            "tool_calls":[{
+                "id":"call_1",
+                "type":"function",
+                "function":{"name":"get_weather","arguments":"{\"city\":\"Paris\",\"note\":\"ok\"}"}
+            }]
+        }),
+        json!({"role":"tool","tool_call_id":"call_1","content":"20C sunny"}),
+    ];
+    let history_prepared = template.prepare(&history_req).unwrap();
+    assert!(history_prepared
+        .description()
+        .prompt
+        .contains("<|message_model|>get_weather<|content_invoke_tool_json|>{\"name\":\"get_weather\",\"args\":{\"city\":\"Paris\",\"note\":\"ok\"}}<|end_message|>"));
+    assert!(history_prepared
+        .description()
+        .prompt
+        .contains("<|message_tool|>get_weather<|content_text|>20C sunny<|end_message|>"));
+}
+
+#[test]
+fn ergo_template_rendering_and_parsing() {
+    let template = Template::new(ERGO, &special("<bos>", "<ctrl100>")).unwrap();
+
+    // 1. Default system prompt, user turn, and thinking generation prompt.
+    let chat_req = Request::new(
+        vec![json!({"role":"user","content":"What is 2+2?"})],
+        946684800,
+    );
+    let chat_prepared = template.prepare(&chat_req).unwrap();
+    let chat_desc = chat_prepared.description();
+    assert!(chat_desc
+        .prompt
+        .starts_with("System<ctrl0>You are Ergo, a model built by Amazon."));
+    assert!(chat_desc
+        .prompt
+        .ends_with("<ctrl100>\nUser<ctrl0>What is 2+2?<ctrl100>\nAssistant<ctrl0><ctrl1>"));
+    assert_eq!(chat_desc.generation_prefix, "\nAssistant<ctrl0><ctrl1>");
+    assert!(chat_desc.supports_thinking);
+    assert_eq!(chat_desc.thinking_start, "<ctrl1>");
+    assert_eq!(chat_desc.thinking_ends, vec!["<ctrl2>"]);
+    assert!(chat_desc.additional_stops.contains(&"<ctrl100>".to_string()));
+    assert!(chat_desc.additional_stops.contains(&"<eos>".to_string()));
+
+    // Full + byte-at-a-time streaming parse of reasoning + content + <ctrl100>.
+    assert_eq!(
+        parse(&chat_prepared, "2+2 is 4.<ctrl2>The answer is 4.<ctrl100>").unwrap(),
+        Transcript {
+            reasoning: "2+2 is 4.".into(),
+            content: "The answer is 4.".into(),
+            ..Default::default()
+        }
+    );
+
+    // Unclosed reasoning (truncated before <ctrl2>).
+    assert_eq!(
+        parse(&chat_prepared, "Still thinking about 2+2").unwrap(),
+        Transcript {
+            reasoning: "Still thinking about 2+2".into(),
+            ..Default::default()
+        }
+    );
+
+    // 2. Disabled thinking: generation prompt ends with <ctrl1><ctrl2>, no reasoning emitted.
+    let mut disabled_req = Request::new(
+        vec![json!({"role":"user","content":"Say hi"})],
+        946684800,
+    );
+    disabled_req
+        .template_arguments
+        .insert("enable_thinking".into(), json!(false));
+    let disabled_prepared = template.prepare(&disabled_req).unwrap();
+    assert_eq!(
+        disabled_prepared.description().generation_prefix,
+        "\nAssistant<ctrl0><ctrl1><ctrl2>"
+    );
+    assert!(disabled_prepared
+        .description()
+        .prompt
+        .ends_with("\nAssistant<ctrl0><ctrl1><ctrl2>"));
+    assert_eq!(
+        parse(&disabled_prepared, "Hi there!<ctrl100>").unwrap(),
+        Transcript {
+            content: "Hi there!".into(),
+            ..Default::default()
+        }
+    );
+
+    // 3. Tools + reasoning + content + multiple parallel tool calls (streaming byte-at-a-time).
+    let mut tools_req = request(true);
+    tools_req.tools.push(json!({"type":"function","function":{
+        "name":"get_time","description":"Get current time",
+        "parameters":{"type":"object","properties":{"tz":{"type":"string"}},"required":["tz"]}
+    }}));
+    let tools_prepared = template.prepare(&tools_req).unwrap();
+    assert!(tools_prepared
+        .description()
+        .prompt
+        .contains("The tool definition is:\n\n```json\n"));
+    let multi_output = concat!(
+        "Need weather and time.<ctrl2>",
+        "Checking both now.",
+        "<ctrl3>{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Paris\",\"note\":\"warm\"}}<ctrl4>",
+        "<ctrl3>{\"name\":\"get_time\",\"arguments\":{\"tz\":\"Europe/Paris\"}}<ctrl4>",
+        "<ctrl100>"
+    );
+    let parsed_multi = parse(&tools_prepared, multi_output).unwrap();
+    assert_eq!(parsed_multi.reasoning, "Need weather and time.");
+    assert_eq!(parsed_multi.content, "Checking both now.");
+    assert_eq!(parsed_multi.calls.len(), 2);
+    assert_eq!(parsed_multi.calls[0].0, "get_weather");
+    assert_eq!(
+        serde_json::from_str::<Value>(&parsed_multi.calls[0].1).unwrap(),
+        json!({"city": "Paris", "note": "warm"})
+    );
+    assert_eq!(parsed_multi.calls[1].0, "get_time");
+    assert_eq!(
+        serde_json::from_str::<Value>(&parsed_multi.calls[1].1).unwrap(),
+        json!({"tz": "Europe/Paris"})
+    );
+
+    // 4. Disabled thinking with tools.
+    let mut tools_no_think = request(false);
+    tools_no_think
+        .template_arguments
+        .insert("enable_thinking".into(), json!(false));
+    let tools_no_think_prepared = template.prepare(&tools_no_think).unwrap();
+    let parsed_no_think = parse(
+        &tools_no_think_prepared,
+        "<ctrl3>{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Lyon\",\"note\":\"ok\"}}<ctrl4><ctrl100>",
+    )
+    .unwrap();
+    assert_eq!(parsed_no_think.reasoning, "");
+    assert_eq!(parsed_no_think.content, "");
+    assert_eq!(parsed_no_think.calls.len(), 1);
+    assert_eq!(parsed_no_think.calls[0].0, "get_weather");
+    assert_eq!(
+        serde_json::from_str::<Value>(&parsed_no_think.calls[0].1).unwrap(),
+        json!({"city": "Lyon", "note": "ok"})
+    );
+
+    // 5. Multi-turn with custom system prompt, assistant tool call, and CodeExecutor tool result.
+    let mut history_req = request(true);
+    history_req.messages = vec![
+        json!({"role":"system","content":"Be concise."}),
+        json!({"role":"user","content":"Weather in Paris?"}),
+        json!({
+            "role":"assistant",
+            "reasoning_content":"I should call get_weather.",
+            "content":"",
+            "tool_calls":[{
+                "id":"call_1",
+                "type":"function",
+                "function":{"name":"get_weather","arguments":"{\"city\":\"Paris\",\"note\":\"ok\"}"}
+            }]
+        }),
+        json!({"role":"tool","tool_call_id":"call_1","content":"20C sunny"}),
+    ];
+    let history_prepared = template.prepare(&history_req).unwrap();
+    let prompt = &history_prepared.description().prompt;
+    assert!(prompt.starts_with("System<ctrl0>Be concise.\nThe tool definition is:"));
+    assert!(prompt.contains(
+        "\nAssistant<ctrl0><ctrl1>I should call get_weather.<ctrl2><ctrl3>{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Paris\",\"note\":\"ok\"}}<ctrl4><ctrl100>"
+    ));
+    assert!(prompt.contains("\nCodeExecutor<ctrl0>20C sunny<ctrl100>\nAssistant<ctrl0><ctrl1>"));
+}
